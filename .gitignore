@@ -1,0 +1,88 @@
+# ===== Secrets and credentials (never commit) =====
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+.aws/
+credentials
+*secret*.json
+*.tfvars.json
+
+# ===== CloudFormation / SAM build output =====
+packaged-template.yaml
+packaged*.yaml
+.aws-sam/
+samconfig.local.toml
+
+# ===== AWS CDK (if used) =====
+# Commit cdk.context.json; ignore the synthesized output
+cdk.out/
+.cdk.staging/
+
+# ===== Terraform (if used) =====
+# Commit .terraform.lock.hcl; ignore local state and plugins
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+crash.log
+crash.*.log
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+
+# ===== Lambda / build artifacts =====
+build/
+dist/
+out/
+*.zip
+*.tar.gz
+layer/
+package/
+
+# ===== Python =====
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+*.egg-info/
+
+# ===== Node.js =====
+node_modules/
+npm-debug.log*
+yarn-error.log*
+.npm/
+coverage/
+
+# ===== Go =====
+bin/
+*.exe
+*.test
+*.out
+go.work.sum
+
+# ===== Logs and temp files =====
+*.log
+tmp/
+*.tmp
+*.swp
+*.bak
+
+# ===== Editors and OS =====
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+.idea/
+*.iml
+.DS_Store
+Thumbs.db
+desktop.ini
