@@ -64,7 +64,7 @@ Resources:
   InstanceRole:
     Type: AWS::IAM::Role
     Properties:
-      RoleName: !Sub "${ResourcePrefix}-${EnvironmentName}-ec2-ssm-role"
+      RoleName: !Sub "${ResourcePrefix}-${EnvironmentName}-ec2-ssm-role2"
       Description: !Sub "EC2 instance role for ${AWS::StackName} (SSM Session Manager)"
       AssumeRolePolicyDocument:
         Version: "2012-10-17"
