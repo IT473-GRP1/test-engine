@@ -1,0 +1,156 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  CS-TestApp - Single t3.micro EC2 instance (Amazon Linux 2023) in the default VPC of us-east-2.
+  Access via SSM Session Manager (no SSH). HTTP/HTTPS open to the CIDR you choose.
+  Deployed by AWS CodePipeline (GitHub source -> CloudFormation deploy action).
+  The deploy action must set Capabilities: CAPABILITY_NAMED_IAM (the IAM role and
+  instance profile are named with the CS-TestApp- prefix).
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Naming }
+        Parameters: [ResourcePrefix, EnvironmentName]
+      - Label: { default: Instance }
+        Parameters: [InstanceType, LatestAmiId, RootVolumeSize]
+      - Label: { default: Network }
+        Parameters: [WebIngressCidr]
+
+Parameters:
+  ResourcePrefix:
+    Type: String
+    Default: CS-TestApp
+    AllowedPattern: ^[A-Za-z][A-Za-z0-9-]{1,15}$
+    Description: Prefix for named resources. Must match the prefix the pipeline's CloudFormation role is allowed to manage (CS-TestApp-*).
+
+  EnvironmentName:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, test, prod]
+    Description: Environment tag / name segment.
+
+  InstanceType:
+    Type: String
+    Default: t3.micro
+    AllowedValues: [t3.micro]
+    Description: EC2 instance type.
+
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+    Description: Latest Amazon Linux 2023 AMI, resolved from the public SSM parameter at each deploy.
+
+  RootVolumeSize:
+    Type: Number
+    Default: 8
+    MinValue: 8
+    MaxValue: 30
+    Description: Root EBS volume size (GiB), gp3, encrypted.
+
+  WebIngressCidr:
+    Type: String
+    Default: 0.0.0.0/0
+    AllowedPattern: ^(\d{1,3}\.){3}\d{1,3}/\d{1,2}$
+    ConstraintDescription: Must be an IPv4 CIDR, e.g. 203.0.113.0/24.
+    Description: CIDR allowed to reach ports 80 and 443.
+
+Rules:
+  RegionIsUsEast2:
+    Assertions:
+      - Assert: !Equals [!Ref "AWS::Region", us-east-2]
+        AssertDescription: This template must be deployed in us-east-2 (set the CodePipeline deploy action Region accordingly).
+
+Resources:
+  InstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${ResourcePrefix}-${EnvironmentName}-ec2-ssm-role"
+      Description: !Sub "EC2 instance role for ${AWS::StackName} (SSM Session Manager)"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore"
+      Tags:
+        - Key: Project
+          Value: !Ref ResourcePrefix
+        - Key: Environment
+          Value: !Ref EnvironmentName
+
+  InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      InstanceProfileName: !Sub "${ResourcePrefix}-${EnvironmentName}-ec2-profile"
+      Roles:
+        - !Ref InstanceRole
+
+  WebSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub "${ResourcePrefix}-${EnvironmentName}-web-sg"
+      GroupDescription: Allow HTTP and HTTPS inbound
+      # No VpcId -> created in the default VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: !Ref WebIngressCidr
+          Description: HTTP
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: !Ref WebIngressCidr
+          Description: HTTPS
+      Tags:
+        - Key: Name
+          Value: !Sub "${ResourcePrefix}-${EnvironmentName}-web-sg"
+        - Key: Project
+          Value: !Ref ResourcePrefix
+        - Key: Environment
+          Value: !Ref EnvironmentName
+
+  Instance:
+    Type: AWS::EC2::Instance
+    Properties:
+      InstanceType: !Ref InstanceType
+      ImageId: !Ref LatestAmiId
+      IamInstanceProfile: !Ref InstanceProfile
+      SecurityGroupIds:
+        - !GetAtt WebSecurityGroup.GroupId
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs:
+            VolumeType: gp3
+            VolumeSize: !Ref RootVolumeSize
+            Encrypted: true
+            DeleteOnTermination: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${ResourcePrefix}-${EnvironmentName}-t3micro"
+        - Key: Project
+          Value: !Ref ResourcePrefix
+        - Key: Environment
+          Value: !Ref EnvironmentName
+
+Outputs:
+  InstanceId:
+    Value: !Ref Instance
+    Export:
+      Name: !Sub "${AWS::StackName}-InstanceId"
+  PublicIp:
+    Value: !GetAtt Instance.PublicIp
+  PublicDnsName:
+    Value: !GetAtt Instance.PublicDnsName
+  SecurityGroupId:
+    Value: !GetAtt WebSecurityGroup.GroupId
+    Export:
+      Name: !Sub "${AWS::StackName}-WebSecurityGroupId"
+  InstanceRoleArn:
+    Value: !GetAtt InstanceRole.Arn
+  SsmSessionCommand:
+    Description: Connect with Session Manager
+    Value: !Sub "aws ssm start-session --target ${Instance} --region ${AWS::Region}"
