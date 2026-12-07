@@ -227,6 +227,8 @@ Resources:
           commands:
             01_deploy:
               command: /opt/cs-testapp/deploy.sh
+            02_test:
+              command: cat /etc/os-release
 
     Properties:
       ImageId: !Ref LatestAmiId
