@@ -1,0 +1,260 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  CS-TestApp - t3.micro Amazon Linux 2023 instance (default VPC, us-east-2)
+  running the test-engine Node.js app. Deployed by CodePipeline (CloudFormation
+  only). Each pipeline run passes the new source artifact location; cfn-hup on
+  the instance detects the change and redeploys the code in place.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Set by CodePipeline (parameter overrides) }
+        Parameters: [ArtifactBucket, ArtifactKey]
+      - Label: { default: Instance and app }
+        Parameters: [InstanceType, LatestAmiId, NodeMajorVersion, AppPort, AppSubdir, AllowedCidr]
+
+Rules:
+  OnlyUsEast2:
+    Assertions:
+      - Assert: !Equals [!Ref 'AWS::Region', us-east-2]
+        AssertDescription: This stack is designed for us-east-2.
+
+Parameters:
+  ArtifactBucket:
+    Type: String
+    Description: Pipeline artifact bucket (Fn::GetArtifactAtt SourceArtifact BucketName).
+  ArtifactKey:
+    Type: String
+    Description: Source zip object key (Fn::GetArtifactAtt SourceArtifact ObjectKey). Changes every run.
+  InstanceType:
+    Type: String
+    Default: t3.micro
+    AllowedValues: [t3.micro]
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+    Description: Latest Amazon Linux 2023 AMI, resolved from the public SSM parameter.
+  NodeMajorVersion:
+    Type: String
+    Default: '22'
+    AllowedValues: ['22', '24']
+  AppPort:
+    Type: Number
+    Default: 3000
+    Description: Port the app listens on (exported to the app as PORT).
+  AppSubdir:
+    Type: String
+    Default: '.'
+    Description: Folder in the repo that holds package.json ('.' = repo root).
+  AllowedCidr:
+    Type: String
+    Default: 0.0.0.0/0
+    Description: CIDR allowed to reach the app port.
+
+Resources:
+  AppSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      # No VpcId: the group is created in the region's default VPC.
+      GroupDescription: CS-TestApp app port only (no SSH; use Session Manager)
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: !Ref AppPort
+          ToPort: !Ref AppPort
+          CidrIp: !Ref AllowedCidr
+      Tags:
+        - { Key: Name, Value: CS-TestApp-SG }
+
+  InstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: CS-TestApp-EC2-Role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ec2.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: CS-TestApp-EC2-Deploy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ReadPipelineArtifacts
+                Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub arn:${AWS::Partition}:s3:::${ArtifactBucket}/*
+              - Sid: CfnHelperScripts
+                Effect: Allow
+                Action:
+                  - cloudformation:DescribeStackResource
+                  - cloudformation:SignalResource
+                Resource: !Ref AWS::StackId
+
+  InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      InstanceProfileName: CS-TestApp-EC2-Profile
+      Roles: [!Ref InstanceRole]
+
+  AppInstance:
+    Type: AWS::EC2::Instance
+    CreationPolicy:
+      ResourceSignal:
+        Timeout: PT15M
+    Metadata:
+      AWS::CloudFormation::Init:
+        configSets:
+          full: [setup, deploy]
+          deployOnly: [deploy]
+
+        setup:
+          files:
+            /etc/cfn/cfn-hup.conf:
+              content: !Sub |
+                [main]
+                stack=${AWS::StackId}
+                region=${AWS::Region}
+                interval=1
+                verbose=true
+              mode: '000400'
+              owner: root
+              group: root
+            /etc/cfn/hooks.d/cs-testapp.conf:
+              content: !Sub |
+                [cs-testapp-redeploy]
+                triggers=post.update
+                path=Resources.AppInstance.Metadata.AWS::CloudFormation::Init
+                action=/opt/aws/bin/cfn-init -v --stack ${AWS::StackName} --resource AppInstance --configsets deployOnly --region ${AWS::Region}
+                runas=root
+              mode: '000400'
+              owner: root
+              group: root
+            /etc/systemd/system/cfn-hup.service:
+              content: |
+                [Unit]
+                Description=CloudFormation cfn-hup daemon
+                After=network-online.target
+                [Service]
+                Type=simple
+                ExecStart=/opt/aws/bin/cfn-hup
+                Restart=always
+                [Install]
+                WantedBy=multi-user.target
+            /etc/systemd/system/cs-testapp.service:
+              content: |
+                [Unit]
+                Description=CS-TestApp Node.js app (test-engine)
+                After=network-online.target
+                [Service]
+                User=nodeapp
+                EnvironmentFile=/etc/cs-testapp/release.env
+                Environment=NODE_ENV=production
+                ExecStart=/opt/cs-testapp/start.sh
+                Restart=always
+                RestartSec=5
+                [Install]
+                WantedBy=multi-user.target
+            /opt/cs-testapp/start.sh:
+              content: |
+                #!/bin/bash
+                cd "/opt/cs-testapp/current/${APP_SUBDIR:-.}" || exit 1
+                exec npm start
+              mode: '000755'
+              owner: root
+              group: root
+            /opt/cs-testapp/deploy.sh:
+              content: |
+                #!/bin/bash
+                # Pulls the pipeline's source zip from S3 and (re)starts the app.
+                set -euo pipefail
+                source /etc/cs-testapp/release.env
+                export HOME=/root
+                BASE=/opt/cs-testapp
+                REL="$BASE/releases/$(date +%Y%m%d%H%M%S)"
+                mkdir -p "$REL"
+                echo "Deploying s3://$ARTIFACT_BUCKET/$ARTIFACT_KEY"
+                aws s3 cp "s3://$ARTIFACT_BUCKET/$ARTIFACT_KEY" /tmp/cs-testapp.zip --region "$AWS_REGION" --only-show-errors
+                unzip -q -o /tmp/cs-testapp.zip -d "$REL"
+                rm -f /tmp/cs-testapp.zip
+                APP="$REL/${APP_SUBDIR:-.}"
+                if [ ! -f "$APP/package.json" ]; then
+                  echo "No package.json in $APP - nothing to start yet"
+                  exit 0
+                fi
+                cd "$APP"
+                if [ -f package-lock.json ]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi
+                npm run build --if-present
+                npm prune --omit=dev
+                chown -R nodeapp:nodeapp "$REL"
+                ln -sfn "$REL" "$BASE/current"
+                systemctl restart cs-testapp
+                ls -1dt "$BASE"/releases/* | tail -n +4 | xargs -r rm -rf
+                echo "Deploy complete"
+              mode: '000755'
+              owner: root
+              group: root
+          commands:
+            01_swap:
+              # t3.micro has 1 GiB RAM; swap keeps npm installs from running out of memory.
+              command: |
+                if [ ! -f /swapfile ]; then
+                  dd if=/dev/zero of=/swapfile bs=1M count=1024
+                  chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile
+                  echo '/swapfile swap swap defaults 0 0' >> /etc/fstab
+                fi
+            02_packages:
+              command: !Sub dnf install -y nodejs${NodeMajorVersion} nodejs${NodeMajorVersion}-npm unzip
+            03_app_user:
+              command: id nodeapp || useradd --system --create-home --shell /sbin/nologin nodeapp
+            04_services:
+              command: systemctl daemon-reload && systemctl enable --now cfn-hup && systemctl enable cs-testapp
+
+        deploy:
+          files:
+            /etc/cs-testapp/release.env:
+              content: !Sub |
+                ARTIFACT_BUCKET=${ArtifactBucket}
+                ARTIFACT_KEY=${ArtifactKey}
+                APP_SUBDIR=${AppSubdir}
+                AWS_REGION=${AWS::Region}
+                PORT=${AppPort}
+              mode: '000644'
+              owner: root
+              group: root
+          commands:
+            01_deploy:
+              command: /opt/cs-testapp/deploy.sh
+
+    Properties:
+      ImageId: !Ref LatestAmiId
+      InstanceType: !Ref InstanceType
+      IamInstanceProfile: !Ref InstanceProfile
+      SecurityGroupIds:
+        - !GetAtt AppSecurityGroup.GroupId
+      Tags:
+        - { Key: Name, Value: CS-TestApp-Web }
+        # Changes on every pipeline run so CloudFormation pushes the new
+        # metadata; cfn-hup then runs the deploy config set.
+        - { Key: DeployedArtifact, Value: !Ref ArtifactKey }
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash -x
+          dnf install -y aws-cfn-bootstrap
+          /opt/aws/bin/cfn-init -v --stack ${AWS::StackName} --resource AppInstance --configsets full --region ${AWS::Region}
+          /opt/aws/bin/cfn-signal -e $? --stack ${AWS::StackName} --resource AppInstance --region ${AWS::Region}
+
+Outputs:
+  InstanceId:
+    Value: !Ref AppInstance
+  PublicDnsName:
+    Value: !GetAtt AppInstance.PublicDnsName
+  AppURL:
+    Value: !Sub http://${AppInstance.PublicDnsName}:${AppPort}
+  DeployedArtifact:
+    Value: !Ref ArtifactKey
+  ShellAccess:
+    Description: Open a shell (needs the Session Manager plugin), or use EC2 console > Connect > Session Manager.
+    Value: !Sub aws ssm start-session --target ${AppInstance} --region ${AWS::Region}
