@@ -1,0 +1,208 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  CS-TestApp - two S3 buckets (us-east-2) supporting the e-commerce app:
+  (1) a Delivery bucket for shipping documents and logistics objects (labels,
+  manifests, packing slips, carrier/tracking exports), and (2) an Orders bucket
+  for invoices, order exports and backups. Both buckets are private, encrypted,
+  versioned and require TLS.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: General }
+        Parameters: [EnvironmentName]
+      - Label: { default: Delivery bucket }
+        Parameters: [DeliveryTransitionDays, DeliveryTempExpirationDays]
+      - Label: { default: Orders bucket }
+        Parameters: [OrderTransitionDays]
+      - Label: { default: Both buckets }
+        Parameters: [NoncurrentVersionRetentionDays]
+
+Rules:
+  OnlyUsEast2:
+    Assertions:
+      - Assert: !Equals [!Ref 'AWS::Region', us-east-2]
+        AssertDescription: This stack is designed for us-east-2.
+
+Parameters:
+  EnvironmentName:
+    Type: String
+    Default: dev
+    AllowedPattern: '^[a-z0-9-]{2,12}$'
+    ConstraintDescription: 2-12 lowercase letters, numbers or hyphens (used in bucket names).
+    Description: Environment suffix used in bucket names (e.g. dev, test, prod).
+  DeliveryTransitionDays:
+    Type: Number
+    Default: 60
+    MinValue: 30
+    Description: Days before shipping documents move to Standard-IA (minimum 30 for S3).
+  DeliveryTempExpirationDays:
+    Type: Number
+    Default: 3
+    MinValue: 1
+    Description: Days before objects under the tmp/ prefix (e.g. generated label batches) are deleted.
+  OrderTransitionDays:
+    Type: Number
+    Default: 90
+    MinValue: 30
+    Description: Days before order documents move to Standard-IA (minimum 30 for S3).
+  NoncurrentVersionRetentionDays:
+    Type: Number
+    Default: 90
+    MinValue: 1
+    Description: Days to keep old (overwritten/deleted) object versions before they expire.
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # 1) Delivery: shipping documents and logistics objects (labels, manifests,
+  #    packing slips, carrier/tracking exports). Internal only, never public.
+  # ---------------------------------------------------------------------------
+  DeliveryBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub cs-testapp-delivery-${EnvironmentName}-${AWS::AccountId}-${AWS::Region}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - BucketKeyEnabled: true
+            ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: TransitionShippingDocsToInfrequentAccess
+            Status: Enabled
+            Transitions:
+              - StorageClass: STANDARD_IA
+                TransitionInDays: !Ref DeliveryTransitionDays
+          - Id: ExpireOldVersions
+            Status: Enabled
+            NoncurrentVersionExpiration:
+              NoncurrentDays: !Ref NoncurrentVersionRetentionDays
+          - Id: ExpireTempObjects
+            Status: Enabled
+            Prefix: tmp/
+            ExpirationInDays: !Ref DeliveryTempExpirationDays
+          - Id: AbortIncompleteMultipartUploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+      Tags:
+        - { Key: Name, Value: CS-TestApp-Delivery }
+        - { Key: Purpose, Value: shipping-and-logistics }
+        - { Key: Environment, Value: !Ref EnvironmentName }
+
+  DeliveryBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref DeliveryBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: s3:*
+            Resource:
+              - !GetAtt DeliveryBucket.Arn
+              - !Sub ${DeliveryBucket.Arn}/*
+            Condition:
+              Bool: { 'aws:SecureTransport': 'false' }
+
+  # ---------------------------------------------------------------------------
+  # 2) Orders: invoices, order exports, backups (never public)
+  # ---------------------------------------------------------------------------
+  OrdersBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub cs-testapp-orders-${EnvironmentName}-${AWS::AccountId}-${AWS::Region}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - BucketKeyEnabled: true
+            ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: TransitionOrderDocsToInfrequentAccess
+            Status: Enabled
+            Transitions:
+              - StorageClass: STANDARD_IA
+                TransitionInDays: !Ref OrderTransitionDays
+          - Id: ExpireOldVersions
+            Status: Enabled
+            NoncurrentVersionExpiration:
+              NoncurrentDays: !Ref NoncurrentVersionRetentionDays
+          - Id: ExpireTempExports
+            Status: Enabled
+            Prefix: tmp/
+            ExpirationInDays: 7
+          - Id: AbortIncompleteMultipartUploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+      Tags:
+        - { Key: Name, Value: CS-TestApp-Orders }
+        - { Key: Purpose, Value: orders-and-backups }
+        - { Key: Environment, Value: !Ref EnvironmentName }
+
+  OrdersBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref OrdersBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: s3:*
+            Resource:
+              - !GetAtt OrdersBucket.Arn
+              - !Sub ${OrdersBucket.Arn}/*
+            Condition:
+              Bool: { 'aws:SecureTransport': 'false' }
+
+Outputs:
+  DeliveryBucketName:
+    Description: Delivery bucket name.
+    Value: !Ref DeliveryBucket
+    Export:
+      Name: !Sub ${AWS::StackName}-DeliveryBucketName
+  DeliveryBucketArn:
+    Description: Delivery bucket ARN (use in IAM policies for the app role).
+    Value: !GetAtt DeliveryBucket.Arn
+    Export:
+      Name: !Sub ${AWS::StackName}-DeliveryBucketArn
+
+  OrdersBucketName:
+    Description: Orders bucket name.
+    Value: !Ref OrdersBucket
+    Export:
+      Name: !Sub ${AWS::StackName}-OrdersBucketName
+  OrdersBucketArn:
+    Description: Orders bucket ARN (use in IAM policies for the app role).
+    Value: !GetAtt OrdersBucket.Arn
+    Export:
+      Name: !Sub ${AWS::StackName}-OrdersBucketArn
