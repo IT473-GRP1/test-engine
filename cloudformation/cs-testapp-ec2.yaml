@@ -1,7 +1,8 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Description: >-
-  CS-TestApp - t3.micro Amazon Linux 2023 instance (default VPC, us-east-2)
-  running the test-engine Node.js app. Deployed by CodePipeline (CloudFormation
+  CS-TestApp - t3.micro Amazon Linux 2023 instance (us-east-2) running the
+  test-engine Node.js app in a public subnet of the cs-testapp-vpc.yaml stack,
+  which must be deployed first. Deployed by CodePipeline (CloudFormation
   only). Each pipeline run passes the new source artifact location; cfn-hup on
   the instance detects the change and redeploys the code in place.
 
@@ -10,8 +11,10 @@ Metadata:
     ParameterGroups:
       - Label: { default: Set by CodePipeline (parameter overrides) }
         Parameters: [ArtifactBucket, ArtifactKey]
+      - Label: { default: Network }
+        Parameters: [VpcStackName]
       - Label: { default: Instance and app }
-        Parameters: [InstanceType, LatestAmiId, NodeMajorVersion, AppPort, AppSubdir, AllowedCidr]
+        Parameters: [InstanceType, LatestAmiId, NodeMajorVersion, AppPort, AppSubdir]
 
 Rules:
   OnlyUsEast2:
@@ -26,6 +29,10 @@ Parameters:
   ArtifactKey:
     Type: String
     Description: Source zip object key (Fn::GetArtifactAtt SourceArtifact ObjectKey). Changes every run.
+  VpcStackName:
+    Type: String
+    Default: cs-testapp-vpc
+    Description: Name of the deployed cs-testapp-vpc.yaml stack (its exports are imported here).
   InstanceType:
     Type: String
     Default: t3.micro
@@ -41,30 +48,13 @@ Parameters:
   AppPort:
     Type: Number
     Default: 3000
-    Description: Port the app listens on (exported to the app as PORT).
+    Description: Port the app listens on (exported to the app as PORT). Must match AppPort in cs-testapp-vpc.yaml.
   AppSubdir:
     Type: String
     Default: '.'
     Description: Folder in the repo that holds package.json ('.' = repo root).
-  AllowedCidr:
-    Type: String
-    Default: 0.0.0.0/0
-    Description: CIDR allowed to reach the app port.
 
 Resources:
-  AppSecurityGroup:
-    Type: AWS::EC2::SecurityGroup
-    Properties:
-      # No VpcId: the group is created in the region's default VPC.
-      GroupDescription: CS-TestApp app port only (no SSH; use Session Manager)
-      SecurityGroupIngress:
-        - IpProtocol: tcp
-          FromPort: !Ref AppPort
-          ToPort: !Ref AppPort
-          CidrIp: !Ref AllowedCidr
-      Tags:
-        - { Key: Name, Value: CS-TestApp-SG }
-
   InstanceRole:
     Type: AWS::IAM::Role
     Properties:
@@ -234,8 +224,15 @@ Resources:
       ImageId: !Ref LatestAmiId
       InstanceType: !Ref InstanceType
       IamInstanceProfile: !Ref InstanceProfile
-      SecurityGroupIds:
-        - !GetAtt AppSecurityGroup.GroupId
+      # The public IP is for outbound access (npm, CloudFormation, Session
+      # Manager). Inbound is limited to the load balancer by the security group.
+      NetworkInterfaces:
+        - DeviceIndex: '0'
+          AssociatePublicIpAddress: true
+          SubnetId:
+            Fn::ImportValue: !Sub ${VpcStackName}-PublicSubnetAId
+          GroupSet:
+            - Fn::ImportValue: !Sub ${VpcStackName}-ComputeSecurityGroupId
       Tags:
         - { Key: Name, Value: CS-TestApp-Web }
         # Changes on every pipeline run so CloudFormation pushes the new
@@ -253,8 +250,12 @@ Outputs:
     Value: !Ref AppInstance
   PublicDnsName:
     Value: !GetAtt AppInstance.PublicDnsName
-  AppURL:
-    Value: !Sub http://${AppInstance.PublicDnsName}:${AppPort}
+  AppPortForward:
+    Description: Reach the app at http://localhost:<AppPort> without the load balancer (needs the Session Manager plugin).
+    Value: !Sub >-
+      aws ssm start-session --target ${AppInstance} --region ${AWS::Region}
+      --document-name AWS-StartPortForwardingSession
+      --parameters portNumber=${AppPort},localPortNumber=${AppPort}
   DeployedArtifact:
     Value: !Ref ArtifactKey
   ShellAccess:
