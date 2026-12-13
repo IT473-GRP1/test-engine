@@ -1,7 +1,7 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Description: >-
-  CS-TestApp - t3.micro Amazon Linux 2023 instance (us-east-2) running the
-  test-engine Node.js app in a public subnet of the cs-testapp-vpc.yaml stack,
+  CS-TestApp (deploy as stack CS-TestApp-EC2-Stack) - t3.micro Amazon Linux 2023 instance (us-east-2) running the
+  test-engine Node.js app in a public subnet of CS-TestApp-VPC-Stack (cs-testapp-vpc.yaml),
   which must be deployed first. Deployed by CodePipeline (CloudFormation
   only). Each pipeline run passes the new source artifact location; cfn-hup on
   the instance detects the change and redeploys the code in place.
@@ -31,8 +31,8 @@ Parameters:
     Description: Source zip object key (Fn::GetArtifactAtt SourceArtifact ObjectKey). Changes every run.
   VpcStackName:
     Type: String
-    Default: cs-testapp-vpc
-    Description: Name of the deployed cs-testapp-vpc.yaml stack (its exports are imported here).
+    Default: CS-TestApp-VPC-Stack
+    Description: Name of the deployed cs-testapp-vpc.yaml stack, case-sensitive (its exports are imported here).
   InstanceType:
     Type: String
     Default: t3.micro
