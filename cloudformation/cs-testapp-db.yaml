@@ -1,0 +1,118 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  CS-TestApp (deploy as stack CS-TestApp-DB-Stack) - Amazon RDS for PostgreSQL,
+  free tier (db.t4g.micro, single-AZ, 20 GiB gp2) in a private subnet in
+  us-east-2a. Networking comes from the VPC stack (cs-testapp-vpc.yaml). The
+  master password is generated and stored by RDS in AWS Secrets Manager.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Stack this depends on }
+        Parameters: [VpcStackName]
+      - Label: { default: Database }
+        Parameters: [EngineVersion, DBInstanceClass, AllocatedStorage, DBName, MasterUsername, BackupRetentionDays]
+
+Rules:
+  OnlyUsEast2:
+    Assertions:
+      - Assert: !Equals [!Ref 'AWS::Region', us-east-2]
+        AssertDescription: This stack is designed for us-east-2.
+
+Parameters:
+  VpcStackName:
+    Type: String
+    Default: CS-TestApp-VPC-Stack
+    Description: Name of the stack deployed from cs-testapp-vpc.yaml (its exports supply the subnet group and security group).
+  EngineVersion:
+    Type: String
+    Default: '18.7'
+    Description: PostgreSQL version. 18.7 is the newest generally available version on RDS.
+  DBInstanceClass:
+    Type: String
+    Default: db.t4g.micro
+    AllowedValues: [db.t4g.micro, db.t3.micro]
+    Description: Free-tier classes only (2 vCPU, 1 GiB RAM). db.t4g.micro is Graviton/ARM; db.t3.micro is Intel.
+  AllocatedStorage:
+    Type: Number
+    Default: 20
+    MinValue: 20
+    MaxValue: 20
+    Description: Storage in GiB (gp2). 20 GiB is the free-tier maximum.
+  DBName:
+    Type: String
+    Default: cstestapp
+    AllowedPattern: '^[a-zA-Z][a-zA-Z0-9_]{0,62}$'
+    Description: Name of the initial database created on the instance.
+  MasterUsername:
+    Type: String
+    Default: cstestadmin
+    AllowedPattern: '^[a-zA-Z][a-zA-Z0-9_]{0,15}$'
+    Description: Master user name. Its password is generated and kept in Secrets Manager.
+  BackupRetentionDays:
+    Type: Number
+    Default: 7
+    MinValue: 0
+    MaxValue: 35
+
+Resources:
+  Database:
+    Type: AWS::RDS::DBInstance
+    # Take a final snapshot if the stack is deleted or the instance is replaced.
+    DeletionPolicy: Snapshot
+    UpdateReplacePolicy: Snapshot
+    Properties:
+      DBInstanceIdentifier: cs-testapp-db
+      Engine: postgres
+      EngineVersion: !Ref EngineVersion
+      AutoMinorVersionUpgrade: true
+      DBInstanceClass: !Ref DBInstanceClass
+      AllocatedStorage: !Ref AllocatedStorage
+      StorageType: gp2
+      StorageEncrypted: true
+      DBName: !Ref DBName
+      MasterUsername: !Ref MasterUsername
+      # RDS creates the password and stores it in Secrets Manager.
+      ManageMasterUserPassword: true
+      # Single-AZ, pinned to us-east-2a. The subnet group still spans 2a/2b/2c
+      # because RDS requires subnets in at least two AZs.
+      MultiAZ: false
+      AvailabilityZone: !Sub ${AWS::Region}a
+      DBSubnetGroupName:
+        Fn::ImportValue: !Sub ${VpcStackName}-DatabaseSubnetGroupName
+      # CS-TestApp-DB-SG: allows 5432 in from the EC2 security group only,
+      # all outbound (0.0.0.0/0) allowed.
+      VPCSecurityGroups:
+        - Fn::ImportValue: !Sub ${VpcStackName}-DatabaseSecurityGroupId
+      PubliclyAccessible: false
+      Port: 5432
+      BackupRetentionPeriod: !Ref BackupRetentionDays
+      CopyTagsToSnapshot: true
+      DeletionProtection: false
+      Tags:
+        - { Key: Name, Value: CS-TestApp-DB }
+
+Outputs:
+  DBInstanceId:
+    Description: RDS instance identifier.
+    Value: !Ref Database
+  DBEndpoint:
+    Description: Hostname the app connects to.
+    Value: !GetAtt Database.Endpoint.Address
+    Export:
+      Name: !Sub ${AWS::StackName}-DBEndpoint
+  DBPort:
+    Description: Postgres port.
+    Value: !GetAtt Database.Endpoint.Port
+    Export:
+      Name: !Sub ${AWS::StackName}-DBPort
+  DBName:
+    Description: Initial database name.
+    Value: !Ref DBName
+    Export:
+      Name: !Sub ${AWS::StackName}-DBName
+  MasterUserSecretArn:
+    Description: Secrets Manager secret holding the master username and password.
+    Value: !GetAtt Database.MasterUserSecret.SecretArn
+    Export:
+      Name: !Sub ${AWS::StackName}-MasterUserSecretArn
