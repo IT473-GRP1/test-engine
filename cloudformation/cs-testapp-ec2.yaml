@@ -2,7 +2,8 @@ AWSTemplateFormatVersion: '2010-09-09'
 Description: >-
   CS-TestApp (deploy as stack CS-TestApp-EC2-Stack) - t3.micro Amazon Linux 2023 instance (us-east-2) running the
   test-engine Node.js app in a public subnet of CS-TestApp-VPC-Stack (cs-testapp-vpc.yaml),
-  which must be deployed first. Deployed by CodePipeline (CloudFormation
+  with access to the buckets in CS-TestApp-S3-Stack (cs-testapp-s3.yaml). Both
+  stacks must be deployed first. Deployed by CodePipeline (CloudFormation
   only). Each pipeline run passes the new source artifact location; cfn-hup on
   the instance detects the change and redeploys the code in place.
 
@@ -13,6 +14,8 @@ Metadata:
         Parameters: [ArtifactBucket, ArtifactKey]
       - Label: { default: Network }
         Parameters: [VpcStackName]
+      - Label: { default: Storage }
+        Parameters: [S3StackName]
       - Label: { default: Instance and app }
         Parameters: [InstanceType, LatestAmiId, NodeMajorVersion, AppPort, AppSubdir]
 
@@ -33,6 +36,10 @@ Parameters:
     Type: String
     Default: CS-TestApp-VPC-Stack
     Description: Name of the deployed cs-testapp-vpc.yaml stack, case-sensitive (its exports are imported here).
+  S3StackName:
+    Type: String
+    Default: CS-TestApp-S3-Stack
+    Description: Name of the deployed cs-testapp-s3.yaml stack, case-sensitive (its bucket ARNs are imported here).
   InstanceType:
     Type: String
     Default: t3.micro
@@ -82,6 +89,30 @@ Resources:
                   - cloudformation:DescribeStackResource
                   - cloudformation:SignalResource
                 Resource: !Ref AWS::StackId
+        - PolicyName: CS-TestApp-EC2-AppBuckets
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ListAppBuckets
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource:
+                  - Fn::ImportValue: !Sub ${S3StackName}-DeliveryBucketArn
+                  - Fn::ImportValue: !Sub ${S3StackName}-OrdersBucketArn
+              - Sid: ReadWriteAppObjects
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                Resource:
+                  - Fn::Sub:
+                      - ${BucketArn}/*
+                      - BucketArn:
+                          Fn::ImportValue: !Sub ${S3StackName}-DeliveryBucketArn
+                  - Fn::Sub:
+                      - ${BucketArn}/*
+                      - BucketArn:
+                          Fn::ImportValue: !Sub ${S3StackName}-OrdersBucketArn
 
   InstanceProfile:
     Type: AWS::IAM::InstanceProfile
