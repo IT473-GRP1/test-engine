@@ -1,0 +1,451 @@
+AWSTemplateFormatVersion: '2010-09-09'
+
+Description: >-
+  CS-TestApp (deploy as stack CS-TestApp-ALB-Stack) - internet-facing
+  Application Load Balancer and an Auto Scaling Group (t3.micro, Amazon Linux
+  2023, us-east-2) running the test-engine Node.js app in the public subnets of
+  CS-TestApp-VPC-Stack (cs-testapp-vpc.yaml), with access to the buckets in
+  CS-TestApp-S3-Stack (cs-testapp-s3.yaml). Both stacks must be deployed first.
+  This stack replaces the single-instance cs-testapp-ec2.yaml. Deployed by
+  CodePipeline (CloudFormation only). Each pipeline run passes the new source
+  artifact location; that changes the launch template, so the Auto Scaling
+  Group does a rolling replacement and new instances pull the new code at boot.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Set by CodePipeline (parameter overrides) }
+        Parameters: [ArtifactBucket, ArtifactKey]
+      - Label: { default: Stacks this depends on }
+        Parameters: [VpcStackName, S3StackName]
+      - Label: { default: Instance and app }
+        Parameters: [InstanceType, LatestAmiId, NodeMajorVersion, AppPort, AppSubdir]
+      - Label: { default: Auto Scaling }
+        Parameters: [MinSize, MaxSize, TargetCpuPercent, HealthCheckGracePeriod]
+      - Label: { default: Load balancer }
+        Parameters: [HealthCheckPath, HealthCheckMatcher, CertificateArn]
+
+Rules:
+  OnlyUsEast2:
+    Assertions:
+      - Assert: !Equals [!Ref 'AWS::Region', us-east-2]
+        AssertDescription: This stack is designed for us-east-2.
+
+Conditions:
+  HasCertificate: !Not [!Equals [!Ref CertificateArn, '']]
+
+Parameters:
+  # ---- Set by CodePipeline ----
+  ArtifactBucket:
+    Type: String
+    Description: Pipeline artifact bucket (Fn::GetArtifactAtt SourceArtifact BucketName).
+  ArtifactKey:
+    Type: String
+    Description: Source zip object key (Fn::GetArtifactAtt SourceArtifact ObjectKey). Changes every run.
+
+  # ---- Stacks this depends on ----
+  VpcStackName:
+    Type: String
+    Default: CS-TestApp-VPC-Stack
+    Description: Name of the deployed cs-testapp-vpc.yaml stack, case-sensitive (its exports are imported here).
+  S3StackName:
+    Type: String
+    Default: CS-TestApp-S3-Stack
+    Description: Name of the deployed cs-testapp-s3.yaml stack, case-sensitive (its bucket ARNs are imported here).
+
+  # ---- Instance and app ----
+  InstanceType:
+    Type: String
+    Default: t3.micro
+    AllowedValues: [t3.micro, t3.small]
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+    Description: Latest Amazon Linux 2023 AMI, resolved from the public SSM parameter.
+  NodeMajorVersion:
+    Type: String
+    Default: '22'
+    AllowedValues: ['22', '24']
+  AppPort:
+    Type: Number
+    Default: 3000
+    Description: Port the app listens on (exported to the app as PORT). Must match AppPort in cs-testapp-vpc.yaml.
+  AppSubdir:
+    Type: String
+    Default: '.'
+    Description: Folder in the repo that holds package.json ('.' = repo root).
+
+  # ---- Auto Scaling ----
+  MinSize:
+    Type: Number
+    Default: 1
+    MinValue: 1
+    Description: Minimum number of instances.
+  MaxSize:
+    Type: Number
+    Default: 3
+    MinValue: 2
+    Description: Maximum number of instances. Must be at least 2 so a rolling update can launch a new instance before removing an old one.
+  TargetCpuPercent:
+    Type: Number
+    Default: 60
+    MinValue: 10
+    MaxValue: 90
+    Description: Average CPU % the group scales to hold (target tracking).
+  HealthCheckGracePeriod:
+    Type: Number
+    Default: 300
+    MinValue: 0
+    Description: Seconds after launch before ALB health checks can mark an instance unhealthy (covers npm install and build).
+
+  # ---- Load balancer ----
+  HealthCheckPath:
+    Type: String
+    Default: /
+    Description: Path the ALB probes. Point this at a real endpoint (e.g. /health) if your app has one.
+  HealthCheckMatcher:
+    Type: String
+    Default: 200-399
+    Description: HTTP codes that count as healthy (e.g. 200 or 200-399).
+  CertificateArn:
+    Type: String
+    Default: ''
+    Description: Optional ACM certificate ARN (us-east-2). When set, the ALB also listens on HTTPS 443. Leave empty for HTTP only.
+
+Resources:
+  # ---------------------------------------------------------------- Load balancer
+  # No fixed Name on the ALB or target group, so CloudFormation can replace
+  # them on update without a name collision. Security groups, subnets and the
+  # VPC all come from the VPC stack.
+  ApplicationLoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Type: application
+      Scheme: internet-facing
+      SecurityGroups:
+        - Fn::ImportValue: !Sub ${VpcStackName}-AlbSecurityGroupId
+      Subnets:
+        - Fn::ImportValue: !Sub ${VpcStackName}-PublicSubnetAId
+        - Fn::ImportValue: !Sub ${VpcStackName}-PublicSubnetBId
+        - Fn::ImportValue: !Sub ${VpcStackName}-PublicSubnetCId
+      Tags:
+        - { Key: Name, Value: CS-TestApp-ALB }
+
+  # No Targets list: the Auto Scaling Group registers and deregisters instances.
+  ApplicationTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      VpcId:
+        Fn::ImportValue: !Sub ${VpcStackName}-VpcId
+      Port: !Ref AppPort
+      Protocol: HTTP
+      TargetType: instance
+      HealthCheckEnabled: true
+      HealthCheckProtocol: HTTP
+      HealthCheckPath: !Ref HealthCheckPath
+      HealthCheckPort: traffic-port
+      HealthCheckIntervalSeconds: 15
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Matcher:
+        HttpCode: !Ref HealthCheckMatcher
+      TargetGroupAttributes:
+        - { Key: deregistration_delay.timeout_seconds, Value: '30' }
+      Tags:
+        - { Key: Name, Value: CS-TestApp-TG }
+
+  HTTPListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref ApplicationLoadBalancer
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref ApplicationTargetGroup
+
+  HTTPSListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Condition: HasCertificate
+    Properties:
+      LoadBalancerArn: !Ref ApplicationLoadBalancer
+      Port: 443
+      Protocol: HTTPS
+      SslPolicy: ELBSecurityPolicy-TLS13-1-2-2021-06
+      Certificates:
+        - CertificateArn: !Ref CertificateArn
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref ApplicationTargetGroup
+
+  # ---------------------------------------------------------------- IAM
+  # No fixed RoleName / InstanceProfileName: cs-testapp-ec2.yaml uses
+  # CS-TestApp-EC2-Role, so both stacks can exist during the cut-over.
+  InstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ec2.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: CS-TestApp-EC2-Deploy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ReadPipelineArtifacts
+                Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub arn:${AWS::Partition}:s3:::${ArtifactBucket}/*
+              - Sid: CfnHelperScripts
+                Effect: Allow
+                Action:
+                  - cloudformation:DescribeStackResource
+                  - cloudformation:SignalResource
+                Resource: !Ref AWS::StackId
+        - PolicyName: CS-TestApp-EC2-AppBuckets
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ListAppBuckets
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource:
+                  - Fn::ImportValue: !Sub ${S3StackName}-DeliveryBucketArn
+                  - Fn::ImportValue: !Sub ${S3StackName}-OrdersBucketArn
+              - Sid: ReadWriteAppObjects
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                Resource:
+                  - Fn::Sub:
+                      - ${BucketArn}/*
+                      - BucketArn:
+                          Fn::ImportValue: !Sub ${S3StackName}-DeliveryBucketArn
+                  - Fn::Sub:
+                      - ${BucketArn}/*
+                      - BucketArn:
+                          Fn::ImportValue: !Sub ${S3StackName}-OrdersBucketArn
+
+  InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref InstanceRole]
+
+  # ---------------------------------------------------------------- Launch template
+  # cfn-init reads its configuration from this resource's Metadata. New
+  # instances run the full config set at boot and pull the current artifact.
+  LaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Metadata:
+      AWS::CloudFormation::Init:
+        configSets:
+          full: [setup, deploy]
+
+        setup:
+          files:
+            /etc/systemd/system/cs-testapp.service:
+              content: |
+                [Unit]
+                Description=CS-TestApp Node.js app (test-engine)
+                After=network-online.target
+                [Service]
+                User=nodeapp
+                EnvironmentFile=/etc/cs-testapp/release.env
+                Environment=NODE_ENV=production
+                ExecStart=/opt/cs-testapp/start.sh
+                Restart=always
+                RestartSec=5
+                [Install]
+                WantedBy=multi-user.target
+            /opt/cs-testapp/start.sh:
+              content: |
+                #!/bin/bash
+                cd "/opt/cs-testapp/current/${APP_SUBDIR:-.}" || exit 1
+                exec npm start
+              mode: '000755'
+              owner: root
+              group: root
+            /opt/cs-testapp/deploy.sh:
+              content: |
+                #!/bin/bash
+                # Pulls the pipeline's source zip from S3 and (re)starts the app.
+                set -euo pipefail
+                source /etc/cs-testapp/release.env
+                export HOME=/root
+                BASE=/opt/cs-testapp
+                REL="$BASE/releases/$(date +%Y%m%d%H%M%S)"
+                mkdir -p "$REL"
+                echo "Deploying s3://$ARTIFACT_BUCKET/$ARTIFACT_KEY"
+                aws s3 cp "s3://$ARTIFACT_BUCKET/$ARTIFACT_KEY" /tmp/cs-testapp.zip --region "$AWS_REGION" --only-show-errors
+                unzip -q -o /tmp/cs-testapp.zip -d "$REL"
+                rm -f /tmp/cs-testapp.zip
+                APP="$REL/${APP_SUBDIR:-.}"
+                if [ ! -f "$APP/package.json" ]; then
+                  echo "No package.json in $APP - nothing to start yet"
+                  exit 0
+                fi
+                cd "$APP"
+                if [ -f package-lock.json ]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi
+                npm run build --if-present
+                npm prune --omit=dev
+                chown -R nodeapp:nodeapp "$REL"
+                ln -sfn "$REL" "$BASE/current"
+                systemctl restart cs-testapp
+                ls -1dt "$BASE"/releases/* | tail -n +4 | xargs -r rm -rf
+                echo "Deploy complete"
+              mode: '000755'
+              owner: root
+              group: root
+          commands:
+            01_swap:
+              # t3.micro has 1 GiB RAM; swap keeps npm installs from running out of memory.
+              command: |
+                if [ ! -f /swapfile ]; then
+                  dd if=/dev/zero of=/swapfile bs=1M count=1024
+                  chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile
+                  echo '/swapfile swap swap defaults 0 0' >> /etc/fstab
+                fi
+            02_packages:
+              command: !Sub dnf install -y nodejs${NodeMajorVersion} nodejs${NodeMajorVersion}-npm unzip
+            03_app_user:
+              command: id nodeapp || useradd --system --create-home --shell /sbin/nologin nodeapp
+            04_services:
+              command: systemctl daemon-reload && systemctl enable cs-testapp
+
+        deploy:
+          files:
+            /etc/cs-testapp/release.env:
+              content: !Sub |
+                ARTIFACT_BUCKET=${ArtifactBucket}
+                ARTIFACT_KEY=${ArtifactKey}
+                APP_SUBDIR=${AppSubdir}
+                AWS_REGION=${AWS::Region}
+                PORT=${AppPort}
+              mode: '000644'
+              owner: root
+              group: root
+          commands:
+            01_deploy:
+              command: /opt/cs-testapp/deploy.sh
+
+    Properties:
+      LaunchTemplateData:
+        ImageId: !Ref LatestAmiId
+        InstanceType: !Ref InstanceType
+        IamInstanceProfile:
+          Arn: !GetAtt InstanceProfile.Arn
+        # The public IP is for outbound access (npm, S3, CloudFormation, Session
+        # Manager); the VPC has no NAT gateway. Inbound is limited to the load
+        # balancer by the compute security group.
+        NetworkInterfaces:
+          - DeviceIndex: 0
+            AssociatePublicIpAddress: true
+            Groups:
+              - Fn::ImportValue: !Sub ${VpcStackName}-ComputeSecurityGroupId
+        MetadataOptions:
+          HttpTokens: required
+          HttpEndpoint: enabled
+        TagSpecifications:
+          - ResourceType: instance
+            Tags:
+              - { Key: Name, Value: CS-TestApp-Web }
+              # Changes on every pipeline run, which creates a new launch
+              # template version and triggers the rolling replacement.
+              - { Key: DeployedArtifact, Value: !Ref ArtifactKey }
+        UserData:
+          Fn::Base64: !Sub |
+            #!/bin/bash -x
+            dnf install -y aws-cfn-bootstrap
+            /opt/aws/bin/cfn-init -v --stack ${AWS::StackName} --resource LaunchTemplate --configsets full --region ${AWS::Region}
+            /opt/aws/bin/cfn-signal -e $? --stack ${AWS::StackName} --resource AutoScalingGroup --region ${AWS::Region}
+
+  # ---------------------------------------------------------------- Auto Scaling
+  AutoScalingGroup:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    # The target group must be attached to a listener before instances register.
+    DependsOn: HTTPListener
+    CreationPolicy:
+      ResourceSignal:
+        Count: !Ref MinSize
+        Timeout: PT15M
+    UpdatePolicy:
+      AutoScalingRollingUpdate:
+        # Launch one new instance, wait for its cfn-signal, then retire an old
+        # one, so the app stays up during a deploy.
+        MinInstancesInService: 1
+        MaxBatchSize: 1
+        PauseTime: PT10M
+        WaitOnResourceSignals: true
+        SuspendProcesses:
+          - HealthCheck
+          - ReplaceUnhealthy
+          - AZRebalance
+          - AlarmNotification
+          - ScheduledActions
+    Properties:
+      MinSize: !Ref MinSize
+      MaxSize: !Ref MaxSize
+      # DesiredCapacity is left out on purpose so a stack update never resets
+      # the size that scaling policies have chosen.
+      VPCZoneIdentifier:
+        - Fn::ImportValue: !Sub ${VpcStackName}-PublicSubnetAId
+        - Fn::ImportValue: !Sub ${VpcStackName}-PublicSubnetBId
+        - Fn::ImportValue: !Sub ${VpcStackName}-PublicSubnetCId
+      LaunchTemplate:
+        LaunchTemplateId: !Ref LaunchTemplate
+        Version: !GetAtt LaunchTemplate.LatestVersionNumber
+      TargetGroupARNs:
+        - !Ref ApplicationTargetGroup
+      HealthCheckType: ELB
+      HealthCheckGracePeriod: !Ref HealthCheckGracePeriod
+      Tags:
+        - { Key: Name, Value: CS-TestApp-ASG, PropagateAtLaunch: false }
+
+  CpuScalingPolicy:
+    Type: AWS::AutoScaling::ScalingPolicy
+    Properties:
+      AutoScalingGroupName: !Ref AutoScalingGroup
+      PolicyType: TargetTrackingScaling
+      TargetTrackingConfiguration:
+        PredefinedMetricSpecification:
+          PredefinedMetricType: ASGAverageCPUUtilization
+        TargetValue: !Ref TargetCpuPercent
+
+Outputs:
+  LoadBalancerDNS:
+    Description: ALB DNS name.
+    Value: !GetAtt ApplicationLoadBalancer.DNSName
+    Export:
+      Name: !Sub ${AWS::StackName}-LoadBalancerDNS
+  AppURL:
+    Description: Application URL (through the ALB).
+    Value: !If
+      - HasCertificate
+      - !Sub https://${ApplicationLoadBalancer.DNSName}
+      - !Sub http://${ApplicationLoadBalancer.DNSName}
+  TargetGroupArn:
+    Description: Target group ARN.
+    Value: !Ref ApplicationTargetGroup
+    Export:
+      Name: !Sub ${AWS::StackName}-TargetGroupArn
+  AutoScalingGroupName:
+    Description: Auto Scaling Group name.
+    Value: !Ref AutoScalingGroup
+    Export:
+      Name: !Sub ${AWS::StackName}-AutoScalingGroupName
+  DeployedArtifact:
+    Description: Source artifact currently deployed.
+    Value: !Ref ArtifactKey
+  ShellAccess:
+    Description: List the group's instances, then open a shell on one (needs the Session Manager plugin), or use EC2 console > Connect > Session Manager.
+    Value: !Sub >-
+      aws ec2 describe-instances --region ${AWS::Region}
+      --filters Name=tag:aws:autoscaling:groupName,Values=${AutoScalingGroup} Name=instance-state-name,Values=running
+      --query "Reservations[].Instances[].InstanceId" --output text
