@@ -1,6 +1,6 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Description: >-
-  CS-TestApp - VPC for us-east-2 with three public and three private subnets
+  CS-TestApp (deploy as stack CS-TestApp-VPC-Stack) - VPC for us-east-2 with three public and three private subnets
   across three availability zones, an S3 gateway endpoint, and security groups
   for the load balancer, EC2 instances and Postgres databases.
 
@@ -245,6 +245,8 @@ Resources:
       Tags:
         - { Key: Name, Value: CS-TestApp-DB-SubnetGroup }
 
+# Export names start with the stack name. cs-testapp-ec2.yaml imports them using
+# its VpcStackName parameter (default CS-TestApp-VPC-Stack), so keep them in sync.
 Outputs:
   VpcId:
     Description: VPC ID.
