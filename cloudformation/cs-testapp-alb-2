@@ -21,7 +21,7 @@ Metadata:
       - Label: { default: Instance and app }
         Parameters: [InstanceType, LatestAmiId, NodeMajorVersion, AppPort, AppSubdir]
       - Label: { default: Auto Scaling }
-        Parameters: [MinSize, MaxSize, TargetCpuPercent, HealthCheckGracePeriod]
+        Parameters: [MinSize, MaxSize, ScaleUpCpuPercent, ScaleDownCpuPercent, HealthCheckGracePeriod]
       - Label: { default: Load balancer }
         Parameters: [HealthCheckPath, HealthCheckMatcher, CertificateArn]
 
@@ -86,12 +86,18 @@ Parameters:
     Default: 3
     MinValue: 2
     Description: Maximum number of instances. Must be at least 2 so a rolling update can launch a new instance before removing an old one.
-  TargetCpuPercent:
+  ScaleUpCpuPercent:
     Type: Number
-    Default: 60
-    MinValue: 10
-    MaxValue: 90
-    Description: Average CPU % the group scales to hold (target tracking).
+    Default: 80
+    MinValue: 50
+    MaxValue: 95
+    Description: Add an instance when average CPU stays above this % for 2 consecutive minutes.
+  ScaleDownCpuPercent:
+    Type: Number
+    Default: 30
+    MinValue: 5
+    MaxValue: 50
+    Description: Remove an instance when average CPU stays below this % for 5 consecutive minutes. Keep it well below ScaleUpCpuPercent.
   HealthCheckGracePeriod:
     Type: Number
     Default: 300
@@ -144,7 +150,7 @@ Resources:
       HealthCheckProtocol: HTTP
       HealthCheckPath: !Ref HealthCheckPath
       HealthCheckPort: traffic-port
-      HealthCheckIntervalSeconds: 15
+      HealthCheckIntervalSeconds: 30
       HealthCheckTimeoutSeconds: 5
       HealthyThresholdCount: 2
       UnhealthyThresholdCount: 3
@@ -408,15 +414,66 @@ Resources:
       Tags:
         - { Key: Name, Value: CS-TestApp-ASG, PropagateAtLaunch: false }
 
-  CpuScalingPolicy:
+  # Separate scale-up and scale-down thresholds (step scaling driven by
+  # CloudWatch alarms). Scale-down waits longer than scale-up to avoid flapping.
+  ScaleUpPolicy:
     Type: AWS::AutoScaling::ScalingPolicy
     Properties:
       AutoScalingGroupName: !Ref AutoScalingGroup
-      PolicyType: TargetTrackingScaling
-      TargetTrackingConfiguration:
-        PredefinedMetricSpecification:
-          PredefinedMetricType: ASGAverageCPUUtilization
-        TargetValue: !Ref TargetCpuPercent
+      PolicyType: StepScaling
+      AdjustmentType: ChangeInCapacity
+      MetricAggregationType: Average
+      EstimatedInstanceWarmup: 300
+      StepAdjustments:
+        - MetricIntervalLowerBound: 0
+          ScalingAdjustment: 1
+
+  ScaleDownPolicy:
+    Type: AWS::AutoScaling::ScalingPolicy
+    Properties:
+      AutoScalingGroupName: !Ref AutoScalingGroup
+      PolicyType: StepScaling
+      AdjustmentType: ChangeInCapacity
+      MetricAggregationType: Average
+      StepAdjustments:
+        - MetricIntervalUpperBound: 0
+          ScalingAdjustment: -1
+
+  HighCpuAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: !Sub Average CPU above ${ScaleUpCpuPercent}% for 2 minutes - add an instance
+      Namespace: AWS/EC2
+      MetricName: CPUUtilization
+      Dimensions:
+        - Name: AutoScalingGroupName
+          Value: !Ref AutoScalingGroup
+      Statistic: Average
+      Period: 60
+      EvaluationPeriods: 2
+      Threshold: !Ref ScaleUpCpuPercent
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref ScaleUpPolicy
+
+  LowCpuAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: !Sub Average CPU below ${ScaleDownCpuPercent}% for 5 minutes - remove an instance
+      Namespace: AWS/EC2
+      MetricName: CPUUtilization
+      Dimensions:
+        - Name: AutoScalingGroupName
+          Value: !Ref AutoScalingGroup
+      Statistic: Average
+      Period: 60
+      EvaluationPeriods: 5
+      Threshold: !Ref ScaleDownCpuPercent
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref ScaleDownPolicy
 
 Outputs:
   LoadBalancerDNS:
