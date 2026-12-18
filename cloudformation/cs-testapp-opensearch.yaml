@@ -1,0 +1,166 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  CS-TestApp (deploy as stack CS-TestApp-OpenSearch-Stack) - single-node OpenSearch
+  domain in a private subnet (us-east-2). Deploy after the VPC and EC2 stacks.
+
+Rules:
+  OnlyUsEast2:
+    Assertions:
+      - Assert: !Equals [!Ref 'AWS::Region', us-east-2]
+        AssertDescription: This stack is designed for us-east-2.
+
+Parameters:
+  VpcStackName:
+    Type: String
+    Default: CS-TestApp-VPC-Stack
+  AppRoleName:
+    Type: String
+    Default: CS-TestApp-EC2-Role
+    Description: Existing EC2 role (from the EC2 stack). Gets HTTP access and is the domain admin.
+  DomainName:
+    Type: String
+    Default: cs-testapp-search
+    AllowedPattern: '^[a-z][a-z0-9-]{2,27}$'
+  EngineVersion:
+    Type: String
+    Default: OpenSearch_2.19
+  InstanceType:
+    Type: String
+    Default: t3.small.search
+  VolumeSize:
+    Type: Number
+    Default: 10
+    MinValue: 10
+  LogRetentionDays:
+    Type: Number
+    Default: 30
+    AllowedValues: [7, 14, 30, 60, 90, 180, 365]
+
+Resources:
+  DomainSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: HTTPS access to OpenSearch
+      VpcId:
+        Fn::ImportValue: !Sub ${VpcStackName}-VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          SourceSecurityGroupId:
+            Fn::ImportValue: !Sub ${VpcStackName}-ComputeSecurityGroupId
+
+  ApplicationLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/opensearch/${DomainName}/application'
+      RetentionInDays: !Ref LogRetentionDays
+
+  IndexSlowLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/opensearch/${DomainName}/index-slow'
+      RetentionInDays: !Ref LogRetentionDays
+
+  SearchSlowLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/opensearch/${DomainName}/search-slow'
+      RetentionInDays: !Ref LogRetentionDays
+
+  LogResourcePolicy:
+    Type: AWS::Logs::ResourcePolicy
+    Properties:
+      PolicyName: !Sub '${DomainName}-opensearch-logs'
+      PolicyDocument: !Sub |
+        {
+          "Version": "2012-10-17",
+          "Statement": [{
+            "Effect": "Allow",
+            "Principal": {"Service": "es.amazonaws.com"},
+            "Action": ["logs:PutLogEvents", "logs:CreateLogStream"],
+            "Resource": "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/opensearch/${DomainName}/*:*",
+            "Condition": {"StringEquals": {"aws:SourceAccount": "${AWS::AccountId}"}}
+          }]
+        }
+
+  OpenSearchDomain:
+    Type: AWS::OpenSearchService::Domain
+    DependsOn: LogResourcePolicy
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    UpdatePolicy:
+      EnableVersionUpgrade: true
+    Properties:
+      DomainName: !Ref DomainName
+      EngineVersion: !Ref EngineVersion
+      ClusterConfig:
+        InstanceType: !Ref InstanceType
+        InstanceCount: 1
+        ZoneAwarenessEnabled: false
+      EBSOptions:
+        EBSEnabled: true
+        VolumeType: gp3
+        VolumeSize: !Ref VolumeSize
+      VPCOptions:
+        SubnetIds:
+          - Fn::ImportValue: !Sub ${VpcStackName}-PrivateSubnetAId
+        SecurityGroupIds:
+          - !Ref DomainSecurityGroup
+      EncryptionAtRestOptions:
+        Enabled: true
+      NodeToNodeEncryptionOptions:
+        Enabled: true
+      DomainEndpointOptions:
+        EnforceHTTPS: true
+        TLSSecurityPolicy: Policy-Min-TLS-1-2-PFS-2023-10
+      AdvancedSecurityOptions:
+        Enabled: true
+        InternalUserDatabaseEnabled: false
+        MasterUserOptions:
+          MasterUserARN: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${AppRoleName}'
+      AccessPolicies:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root'
+            Action: 'es:ESHttp*'
+            Resource: !Sub 'arn:${AWS::Partition}:es:${AWS::Region}:${AWS::AccountId}:domain/${DomainName}/*'
+      LogPublishingOptions:
+        ES_APPLICATION_LOGS:
+          Enabled: true
+          CloudWatchLogsLogGroupArn: !GetAtt ApplicationLogGroup.Arn
+        INDEX_SLOW_LOGS:
+          Enabled: true
+          CloudWatchLogsLogGroupArn: !GetAtt IndexSlowLogGroup.Arn
+        SEARCH_SLOW_LOGS:
+          Enabled: true
+          CloudWatchLogsLogGroupArn: !GetAtt SearchSlowLogGroup.Arn
+
+  AppAccessPolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: CS-TestApp-OpenSearch-Access
+      Roles: [!Ref AppRoleName]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action: 'es:ESHttp*'
+            Resource: !Sub '${OpenSearchDomain.Arn}/*'
+
+  EndpointParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: /cs-testapp/opensearch-endpoint
+      Type: String
+      Value: !GetAtt OpenSearchDomain.DomainEndpoint
+
+Outputs:
+  DomainEndpoint:
+    Value: !GetAtt OpenSearchDomain.DomainEndpoint
+  DomainArn:
+    Value: !GetAtt OpenSearchDomain.Arn
+  DomainSecurityGroupId:
+    Value: !Ref DomainSecurityGroup
