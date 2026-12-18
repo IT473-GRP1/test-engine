@@ -5,7 +5,9 @@ Description: >-
   Application Load Balancer and an Auto Scaling Group (t3.micro, Amazon Linux
   2023, us-east-2) running the test-engine Node.js app in the public subnets of
   CS-TestApp-VPC-Stack (cs-testapp-vpc.yaml), with access to the buckets in
-  CS-TestApp-S3-Stack (cs-testapp-s3.yaml). Both stacks must be deployed first.
+  CS-TestApp-S3-Stack (cs-testapp-s3.yaml) and read/write access to the cart
+  table in CS-TestApp-DynamoDB-Stack (cs-testapp-dynamodb.yaml). All three
+  stacks must be deployed first.
   This stack replaces the single-instance cs-testapp-ec2.yaml. Deployed by
   CodePipeline (CloudFormation only). Each pipeline run passes the new source
   artifact location; that changes the launch template, so the Auto Scaling
@@ -17,7 +19,7 @@ Metadata:
       - Label: { default: Set by CodePipeline (parameter overrides) }
         Parameters: [ArtifactBucket, ArtifactKey]
       - Label: { default: Stacks this depends on }
-        Parameters: [VpcStackName, S3StackName]
+        Parameters: [VpcStackName, S3StackName, DynamoDbStackName]
       - Label: { default: Instance and app }
         Parameters: [InstanceType, LatestAmiId, NodeMajorVersion, AppPort, AppSubdir]
       - Label: { default: Auto Scaling }
@@ -52,6 +54,10 @@ Parameters:
     Type: String
     Default: CS-TestApp-S3-Stack
     Description: Name of the deployed cs-testapp-s3.yaml stack, case-sensitive (its bucket ARNs are imported here).
+  DynamoDbStackName:
+    Type: String
+    Default: CS-TestApp-DynamoDB-Stack
+    Description: Name of the deployed cs-testapp-dynamodb.yaml stack, case-sensitive (its cart table name and ARN are imported here).
 
   # ---- Instance and app ----
   InstanceType:
@@ -238,6 +244,26 @@ Resources:
                       - ${BucketArn}/*
                       - BucketArn:
                           Fn::ImportValue: !Sub ${S3StackName}-OrdersBucketArn
+        # Item-level access to the cart table only. Scan is left out on purpose:
+        # it reads the whole table and burns through the free-tier read capacity.
+        - PolicyName: CS-TestApp-EC2-CartTable
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ReadWriteCarts
+                Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:BatchGetItem
+                  - dynamodb:Query
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:DeleteItem
+                  - dynamodb:BatchWriteItem
+                  - dynamodb:ConditionCheckItem
+                  - dynamodb:DescribeTable
+                Resource:
+                  - Fn::ImportValue: !Sub ${DynamoDbStackName}-CartTableArn
 
   InstanceProfile:
     Type: AWS::IAM::InstanceProfile
@@ -328,12 +354,17 @@ Resources:
         deploy:
           files:
             /etc/cs-testapp/release.env:
-              content: !Sub |
-                ARTIFACT_BUCKET=${ArtifactBucket}
-                ARTIFACT_KEY=${ArtifactKey}
-                APP_SUBDIR=${AppSubdir}
-                AWS_REGION=${AWS::Region}
-                PORT=${AppPort}
+              content:
+                Fn::Sub:
+                  - |
+                    ARTIFACT_BUCKET=${ArtifactBucket}
+                    ARTIFACT_KEY=${ArtifactKey}
+                    APP_SUBDIR=${AppSubdir}
+                    AWS_REGION=${AWS::Region}
+                    PORT=${AppPort}
+                    CART_TABLE_NAME=${CartTableName}
+                  - CartTableName:
+                      Fn::ImportValue: !Sub ${DynamoDbStackName}-CartTableName
               mode: '000644'
               owner: root
               group: root

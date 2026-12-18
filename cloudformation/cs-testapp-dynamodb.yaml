@@ -1,0 +1,99 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  CS-TestApp (deploy as stack CS-TestApp-DynamoDB-Stack) - Amazon DynamoDB
+  table (us-east-2) holding shopping carts for the test-engine app. Partition
+  key cartID, sort key itemID (one item per product in a cart). Free tier:
+  provisioned capacity (5 RCU / 5 WCU, no auto scaling), Standard table class,
+  AWS owned encryption key. The app instances in CS-TestApp-ALB-Stack
+  (cs-testapp-alb.yaml) import this stack's exports.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Table }
+        Parameters: [TableName, ReadCapacityUnits, WriteCapacityUnits]
+
+Rules:
+  OnlyUsEast2:
+    Assertions:
+      - Assert: !Equals [!Ref 'AWS::Region', us-east-2]
+        AssertDescription: This stack is designed for us-east-2.
+
+Parameters:
+  TableName:
+    Type: String
+    Default: cs-testapp-carts
+    AllowedPattern: '^[a-zA-Z0-9_.-]{3,255}$'
+    Description: Name of the cart table. The app gets it as CART_TABLE_NAME.
+  # The always-free tier is 25 RCU and 25 WCU of provisioned capacity in total
+  # for ALL tables in the region, plus 25 GB of storage. Keep the sum of every
+  # table's capacity at or under 25 to stay free.
+  ReadCapacityUnits:
+    Type: Number
+    Default: 5
+    MinValue: 1
+    MaxValue: 25
+    Description: Provisioned read capacity units (free tier is 25 in total across all tables).
+  WriteCapacityUnits:
+    Type: Number
+    Default: 5
+    MinValue: 1
+    MaxValue: 25
+    Description: Provisioned write capacity units (free tier is 25 in total across all tables).
+
+Resources:
+  CartTable:
+    Type: AWS::DynamoDB::Table
+    # Deleting the stack deletes the table and every cart in it.
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      TableName: !Ref TableName
+      # Provisioned, not on-demand (PAY_PER_REQUEST): only provisioned capacity
+      # is covered by the free tier. No auto scaling, so capacity can't grow
+      # past the free allowance.
+      BillingMode: PROVISIONED
+      ProvisionedThroughput:
+        ReadCapacityUnits: !Ref ReadCapacityUnits
+        WriteCapacityUnits: !Ref WriteCapacityUnits
+      # The free tier only covers the Standard class (not Standard-IA).
+      TableClass: STANDARD
+      AttributeDefinitions:
+        - AttributeName: cartID
+          AttributeType: S
+        - AttributeName: itemID
+          AttributeType: S
+      KeySchema:
+        - AttributeName: cartID
+          KeyType: HASH
+        - AttributeName: itemID
+          KeyType: RANGE
+      # Abandoned carts: the app sets expiresAt (Unix epoch seconds) on each
+      # item, and DynamoDB deletes the item some time after that, at no cost.
+      # Items without expiresAt never expire.
+      TimeToLiveSpecification:
+        AttributeName: expiresAt
+        Enabled: true
+      # No SSESpecification: DynamoDB always encrypts at rest with an AWS owned
+      # key, which is free. (SSEEnabled: true would switch to a KMS key, and
+      # KMS requests are billed.)
+      # Point-in-time recovery and streams are off: both are billed.
+      DeletionProtectionEnabled: false
+      Tags:
+        - { Key: Name, Value: CS-TestApp-Carts }
+        - { Key: Purpose, Value: shopping-carts }
+
+# Export names start with the stack name. cs-testapp-alb.yaml imports them
+# using its DynamoDbStackName parameter (default CS-TestApp-DynamoDB-Stack), so
+# keep them in sync.
+Outputs:
+  CartTableName:
+    Description: Cart table name (given to the app as CART_TABLE_NAME).
+    Value: !Ref CartTable
+    Export:
+      Name: !Sub ${AWS::StackName}-CartTableName
+  CartTableArn:
+    Description: Cart table ARN (use in IAM policies for the app role).
+    Value: !GetAtt CartTable.Arn
+    Export:
+      Name: !Sub ${AWS::StackName}-CartTableArn
