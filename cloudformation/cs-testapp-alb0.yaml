@@ -33,23 +33,15 @@ Rules:
 
 Conditions:
   HasCertificate: !Not [!Equals [!Ref CertificateArn, '']]
-  HasArtifact: !And
-    - !Not [!Equals [!Ref ArtifactBucket, '']]
-    - !Not [!Equals [!Ref ArtifactKey, '']]
 
 Parameters:
   # ---- Set by CodePipeline ----
-  # Empty defaults let the stack validate and build without a pipeline (for a
-  # manual test deploy). With either one empty, no app code is deployed.
-  # The pipeline's deploy action should still override both on every run.
   ArtifactBucket:
     Type: String
-    Default: ''
-    Description: Pipeline artifact bucket (Fn::GetArtifactAtt SourceArtifact BucketName). Leave empty to deploy no app code.
+    Description: Pipeline artifact bucket (Fn::GetArtifactAtt SourceArtifact BucketName).
   ArtifactKey:
     Type: String
-    Default: ''
-    Description: Source zip object key (Fn::GetArtifactAtt SourceArtifact ObjectKey). Changes every run. Leave empty to deploy no app code.
+    Description: Source zip object key (Fn::GetArtifactAtt SourceArtifact ObjectKey). Changes every run.
 
   # ---- Stacks this depends on ----
   VpcStackName:
@@ -212,13 +204,10 @@ Resources:
           PolicyDocument:
             Version: '2012-10-17'
             Statement:
-              - !If
-                - HasArtifact
-                - Sid: ReadPipelineArtifacts
-                  Effect: Allow
-                  Action: s3:GetObject
-                  Resource: !Sub arn:${AWS::Partition}:s3:::${ArtifactBucket}/*
-                - !Ref AWS::NoValue
+              - Sid: ReadPipelineArtifacts
+                Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub arn:${AWS::Partition}:s3:::${ArtifactBucket}/*
               - Sid: CfnHelperScripts
                 Effect: Allow
                 Action:
@@ -295,10 +284,6 @@ Resources:
                 # Pulls the pipeline's source zip from S3 and (re)starts the app.
                 set -euo pipefail
                 source /etc/cs-testapp/release.env
-                if [ -z "${ARTIFACT_BUCKET:-}" ] || [ -z "${ARTIFACT_KEY:-}" ]; then
-                  echo "No artifact configured - skipping app deploy"
-                  exit 0
-                fi
                 export HOME=/root
                 BASE=/opt/cs-testapp
                 REL="$BASE/releases/$(date +%Y%m%d%H%M%S)"
@@ -379,7 +364,7 @@ Resources:
               - { Key: Name, Value: CS-TestApp-Web }
               # Changes on every pipeline run, which creates a new launch
               # template version and triggers the rolling replacement.
-              - { Key: DeployedArtifact, Value: !If [HasArtifact, !Ref ArtifactKey, none] }
+              - { Key: DeployedArtifact, Value: !Ref ArtifactKey }
         UserData:
           Fn::Base64: !Sub |
             #!/bin/bash -x
@@ -424,9 +409,7 @@ Resources:
         Version: !GetAtt LaunchTemplate.LatestVersionNumber
       TargetGroupARNs:
         - !Ref ApplicationTargetGroup
-      # With no artifact there is no app to answer the ALB, so fall back to EC2
-      # health checks rather than replacing instances in a loop.
-      HealthCheckType: !If [HasArtifact, ELB, EC2]
+      HealthCheckType: ELB
       HealthCheckGracePeriod: !Ref HealthCheckGracePeriod
       Tags:
         - { Key: Name, Value: CS-TestApp-ASG, PropagateAtLaunch: false }
@@ -515,8 +498,8 @@ Outputs:
     Export:
       Name: !Sub ${AWS::StackName}-AutoScalingGroupName
   DeployedArtifact:
-    Description: Source artifact currently deployed ('none' when no artifact was supplied).
-    Value: !If [HasArtifact, !Ref ArtifactKey, none]
+    Description: Source artifact currently deployed.
+    Value: !Ref ArtifactKey
   ShellAccess:
     Description: List the group's instances, then open a shell on one (needs the Session Manager plugin), or use EC2 console > Connect > Session Manager.
     Value: !Sub >-
