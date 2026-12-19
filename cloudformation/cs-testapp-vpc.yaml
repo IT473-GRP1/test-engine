@@ -1,7 +1,7 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Description: >-
   CS-TestApp (deploy as stack CS-TestApp-VPC-Stack) - VPC for us-east-2 with three public and three private subnets
-  across three availability zones, an S3 gateway endpoint, and security groups
+  across three availability zones, S3 and DynamoDB gateway endpoints, and security groups
   for the load balancer, EC2 instances and Postgres databases.
 
 Rules:
@@ -171,6 +171,18 @@ Resources:
       VpcId: !Ref VPC
       VpcEndpointType: Gateway
       ServiceName: !Sub com.amazonaws.${AWS::Region}.s3
+      RouteTableIds:
+        - !Ref PublicRouteTable
+        - !Ref PrivateRouteTable
+
+  # Free gateway endpoint: DynamoDB traffic from the instances (cart table in
+  # cs-testapp-dynamodb.yaml) stays on the AWS network instead of the internet.
+  DynamoDbGatewayEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref VPC
+      VpcEndpointType: Gateway
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.dynamodb
       RouteTableIds:
         - !Ref PublicRouteTable
         - !Ref PrivateRouteTable
