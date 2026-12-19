@@ -184,7 +184,7 @@ Resources:
             Condition:
               Bool: { 'aws:SecureTransport': 'false' }
 
-# Export names start with the stack name. cs-testapp-ec2.yaml imports the bucket ARNs
+# Export names start with the stack name. cs-testapp-alb.yaml imports the bucket ARNs
 # using its S3StackName parameter (default CS-TestApp-S3-Stack), so keep them in sync.
 Outputs:
   DeliveryBucketName:

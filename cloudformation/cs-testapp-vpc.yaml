@@ -16,7 +16,7 @@ Parameters:
     Default: 3000
     MinValue: 1024
     MaxValue: 65535
-    Description: Port the app listens on. Must match AppPort in cs-testapp-ec2.yaml.
+    Description: Port the app listens on. Must match AppPort in cs-testapp-alb.yaml.
 
 Resources:
   # ----- VPC and internet gateway -----
@@ -257,8 +257,8 @@ Resources:
       Tags:
         - { Key: Name, Value: CS-TestApp-DB-SubnetGroup }
 
-# Export names start with the stack name. cs-testapp-ec2.yaml imports them using
-# its VpcStackName parameter (default CS-TestApp-VPC-Stack), so keep them in sync.
+# Export names start with the stack name. cs-testapp-alb.yaml and cs-testapp-db.yaml import them using
+# their VpcStackName parameter (default CS-TestApp-VPC-Stack), so keep them in sync.
 Outputs:
   VpcId:
     Description: VPC ID.
