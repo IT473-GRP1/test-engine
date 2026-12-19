@@ -28,10 +28,13 @@ Rules:
 Parameters:
   CodeS3Bucket:
     Type: String
+    Default: build-artifacts-20261219
     MinLength: 3
-    Description: Bucket (us-east-2) holding the zip that build.sh uploaded.
+    Description: Bucket (us-east-2) holding the zip that build.sh built.
   CodeS3Key:
     Type: String
+    # Update after each build.sh run that changes the code (the hash changes).
+    Default: lambda/photo-resize-a5b1bbb0a477.zip
     AllowedPattern: '^.*photo-resize-[0-9a-f]{12}\.zip$'
     ConstraintDescription: Use the key build.sh printed, e.g. lambda/photo-resize-0123456789ab.zip.
     Description: Object key of the zip. Each build has a new name, which is what makes CloudFormation update the code.
