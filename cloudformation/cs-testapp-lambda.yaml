@@ -1,0 +1,190 @@
+AWSTemplateFormatVersion: '2010-09-09'
+
+Description: >-
+  CS-TestApp (deploy as stack CS-TestApp-Lambda-Stack) - photo-resize Lambda
+  function for Food Fast proof-of-delivery photos. The web app uploads each
+  driver photo to tmp/proof-photos/ in the Delivery bucket (CS-TestApp-S3-Stack,
+  cs-testapp-s3.yaml) and invokes this function asynchronously; it writes a
+  JPEG of at most MaxPixels on its longest side, with metadata such as GPS
+  removed, to proof-photos/, then deletes the original. Deploy the S3 stack
+  first. The code zip is built by application/lambda/photo_resize/build.sh.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Function code (from build.sh) }
+        Parameters: [CodeS3Bucket, CodeS3Key]
+      - Label: { default: Stacks this depends on }
+        Parameters: [S3StackName]
+      - Label: { default: Function settings }
+        Parameters: [FunctionName, Runtime, MemorySize, TimeoutSeconds, MaxPixels, JpegQuality, LogRetentionDays]
+
+Rules:
+  OnlyUsEast2:
+    Assertions:
+      - Assert: !Equals [!Ref 'AWS::Region', us-east-2]
+        AssertDescription: This stack is designed for us-east-2.
+
+Parameters:
+  CodeS3Bucket:
+    Type: String
+    MinLength: 3
+    Description: Bucket (us-east-2) holding the zip that build.sh uploaded.
+  CodeS3Key:
+    Type: String
+    AllowedPattern: '^.*photo-resize-[0-9a-f]{12}\.zip$'
+    ConstraintDescription: Use the key build.sh printed, e.g. lambda/photo-resize-0123456789ab.zip.
+    Description: Object key of the zip. Each build has a new name, which is what makes CloudFormation update the code.
+  S3StackName:
+    Type: String
+    Default: CS-TestApp-S3-Stack
+    Description: Name of the deployed cs-testapp-s3.yaml stack, case-sensitive (its Delivery bucket is imported here).
+  FunctionName:
+    Type: String
+    Default: cs-testapp-photo-resize
+    AllowedPattern: '^[A-Za-z0-9_-]{1,64}$'
+    Description: Must match PhotoResizeFunctionName in cs-testapp-alb.yaml.
+  Runtime:
+    Type: String
+    Default: python3.14
+    AllowedValues: [python3.14]
+    Description: Lambda has no Python 3.15 runtime yet; build.sh packages Pillow for this version.
+  MemorySize:
+    Type: Number
+    Default: 1024
+    MinValue: 512
+    MaxValue: 3008
+    Description: MB. Lambda CPU scales with memory; 1024 resizes a 12-megapixel phone photo in about a second.
+  TimeoutSeconds:
+    Type: Number
+    Default: 30
+    MinValue: 10
+    MaxValue: 120
+  MaxPixels:
+    Type: Number
+    Default: 1280
+    MinValue: 320
+    MaxValue: 4096
+    Description: Longest side of the stored photo, in pixels (the API also sends this with each request).
+  JpegQuality:
+    Type: Number
+    Default: 82
+    MinValue: 50
+    MaxValue: 95
+  LogRetentionDays:
+    Type: Number
+    Default: 14
+    AllowedValues: [1, 3, 5, 7, 14, 30, 60, 90]
+
+Resources:
+  # Created here (rather than by Lambda on first run) so it has a retention period.
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${FunctionName}
+      RetentionInDays: !Ref LogRetentionDays
+
+  # Least privilege: read and delete originals under tmp/proof-photos/, write
+  # resized copies under proof-photos/, and write its own logs. Nothing else.
+  FunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId }
+      Policies:
+        - PolicyName: CS-TestApp-PhotoResize
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: Logs
+                Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt LogGroup.Arn
+              - Sid: ReadAndRemoveOriginals
+                Effect: Allow
+                Action: [s3:GetObject, s3:DeleteObject]
+                Resource:
+                  Fn::Sub:
+                    - ${BucketArn}/tmp/proof-photos/*
+                    - BucketArn:
+                        Fn::ImportValue: !Sub ${S3StackName}-DeliveryBucketArn
+              - Sid: WriteResized
+                Effect: Allow
+                Action: s3:PutObject
+                Resource:
+                  Fn::Sub:
+                    - ${BucketArn}/proof-photos/*
+                    - BucketArn:
+                        Fn::ImportValue: !Sub ${S3StackName}-DeliveryBucketArn
+
+  Function:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Ref FunctionName
+      Description: Resizes Food Fast proof-of-delivery photos and strips their metadata.
+      Runtime: !Ref Runtime
+      Architectures: [x86_64]
+      Handler: handler.handler
+      Role: !GetAtt FunctionRole.Arn
+      MemorySize: !Ref MemorySize
+      Timeout: !Ref TimeoutSeconds
+      Code:
+        S3Bucket: !Ref CodeS3Bucket
+        S3Key: !Ref CodeS3Key
+      Environment:
+        Variables:
+          MAX_PIXELS: !Ref MaxPixels
+          JPEG_QUALITY: !Ref JpegQuality
+      LoggingConfig:
+        LogGroup: !Ref LogGroup
+      Tags:
+        - { Key: Name, Value: CS-TestApp-PhotoResize }
+
+  # Async invocations: retry twice, then drop. A photo that never gets resized
+  # shows as "failed" in the app after 15 minutes and the driver can retake it.
+  AsyncConfig:
+    Type: AWS::Lambda::EventInvokeConfig
+    Properties:
+      FunctionName: !Ref Function
+      Qualifier: $LATEST
+      MaximumRetryAttempts: 2
+      MaximumEventAgeInSeconds: 3600
+
+  ErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Photo-resize function errors in the last 5 minutes (check its log group).
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref Function
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+
+Outputs:
+  FunctionName:
+    Description: Photo-resize function name (PhotoResizeFunctionName in cs-testapp-alb.yaml).
+    Value: !Ref Function
+    Export:
+      Name: !Sub ${AWS::StackName}-PhotoResizeFunctionName
+  FunctionArn:
+    Description: Photo-resize function ARN.
+    Value: !GetAtt Function.Arn
+    Export:
+      Name: !Sub ${AWS::StackName}-PhotoResizeFunctionArn
+  LogGroupName:
+    Description: Where the function logs.
+    Value: !Ref LogGroup

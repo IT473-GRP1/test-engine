@@ -1,0 +1,32 @@
+[project]
+name = "foodfast-api"
+version = "0.1.0"
+description = "Food Fast backend API (FastAPI, PostgreSQL, DynamoDB)"
+requires-python = ">=3.15"
+dependencies = [
+    "fastapi>=0.168",
+    "uvicorn[standard]>=0.40",
+    "sqlalchemy>=2.1",
+    "psycopg[binary]>=3.3",
+    "alembic>=1.17",
+    "pydantic>=2.14",
+    "pydantic-settings>=2.12",
+    "email-validator>=2.3",
+    "argon2-cffi>=25.1",
+    "pyjwt>=2.10",
+    "boto3>=1.42",
+    "python-multipart>=0.0.20",
+    "pillow>=12.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.0",
+    "httpx2>=2.0",
+    "moto[dynamodb,s3,ses,sesv2,server]>=5.2",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+filterwarnings = ["error::DeprecationWarning:app.*"]

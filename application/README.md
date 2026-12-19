@@ -1,182 +1,224 @@
-# Food Fast - E-commerce Proof of Concept
+# Food Fast: e-commerce proof of concept
 
-A proof-of-concept web store for a food distributor, **Food Fast**.
+A web store and delivery system for **Food Fast**, a wholesale food distributor.
 
-| Layer | Status | Tech |
+| Part | Tech | Folder |
 | --- | --- | --- |
-| Web front end | **Built** | React 19, Vite 8, React Router 7, Leaflet (JavaScript / HTML / CSS) |
-| Backend API | Not built yet (contract documented) | Python 3.12, FastAPI |
-| Database | Provisioned, not connected yet | PostgreSQL 18 on AWS RDS |
-| Hosting | EC2 Auto Scaling behind an ALB (CloudFormation) | Amazon Linux 2023, nginx, systemd |
+| Web front end | React 19, Vite 8, React Router 7, Leaflet | `frontend/` |
+| API | Python 3.15, FastAPI, SQLAlchemy 2, Alembic | `backend/` |
+| Database | PostgreSQL 18 on RDS (orders, users, products, inventory) | `backend/migrations/` |
+| Carts | DynamoDB | |
+| Photo resizing | AWS Lambda (Python 3.14, Pillow) | `lambda/photo_resize/` |
+| Email | Amazon SES | |
+| Hosting | EC2 Auto Scaling behind an ALB, nginx, systemd; CloudFormation | `../cloudformation/` |
 
-The front end runs today against an **in-browser mock API**, so the whole experience can be
-demoed without a backend. When the FastAPI service exists, flip one environment variable.
+The API reference is [`docs/api-contract.md`](docs/api-contract.md).
 
-## What's in the front end
+## What it does
 
-**Customer storefront**
-- Catalog of 20 placeholder items with generated images and visible prices, category filters, and search
-- Cart (persisted in the browser) and **guest checkout** (name, email, phone, address, notes)
-- Mocked payment (nothing is charged)
-- Order confirmation with an order number, and an order tracking page (order number + email)
+**Customers and guests**
 
-**Drivers and dispatch**
-- Driver login (`/driver/login`) and a delivery ticket page (`/driver`) with stops in route order,
-  customer contact info, items, notes, a map, and one-tap status updates
-  (Assigned → Picked Up → Out for Delivery → Delivered)
-- Dispatch dashboard (`/dispatch`): status counts, per-driver load, live route map, all-orders table,
-  and a **Re-optimize routes** button. It polls every 5 seconds.
-- Order assignment and routing are a **backend responsibility**. The mock implements simple
-  load-balancing plus nearest-neighbor routing so the UI is realistic.
+- Catalog of 20 products with live stock. Out-of-stock items are marked and can't be added to
+  a cart; items running low show how many are left.
+- Cart stored on the server (DynamoDB), so it survives a refresh and follows a customer who
+  signs in.
+- Checkout as a guest or a customer, with:
+  - a structured address;
+  - a delivery date and a one-hour window (Mon–Sat, 9 AM–7 PM Eastern, at least 2 hours ahead);
+  - a discount code;
+  - an invoice: subtotal, discount, 7% tax and a $14.99 delivery fee.
+- Order confirmation email (Amazon SES).
+- Order tracking with an order number and email, including the delivery window, the driver, a
+  not-delivered reason, and the proof-of-delivery photo.
+- Customer accounts: sign up, profile and saved address, password change, order history,
+  **reorder** (a new cart limited to what's in stock now), and cancelling an order before pickup.
+- Every form field is checked in the browser and again by the API.
+- A cart can only become one order, so double-clicking or resubmitting can't create a
+  duplicate.
 
-### Demo accounts (mock mode)
+**Drivers** (`/driver`)
 
-Password for all accounts is `password123`.
+- The day's stops in route order on a map.
+- One-tap status steps: Picked Up → Out for Delivery → Delivered.
+- **Not delivered**, with a reason (and details for "Other"). The customer is emailed.
+- **Proof-of-delivery photo** from the phone camera, resized by a Lambda function.
 
-| Username | Role |
-| --- | --- |
-| `driver1`, `driver2`, `driver3` | Delivery driver |
-| `dispatcher` | Dispatch dashboard |
+**Dispatchers** (`/dispatch`)
 
-Tip: place a guest order, then log in as `dispatcher` in another tab to watch it get assigned.
-"Reset demo data" at the bottom of the dispatch page restores the seed data.
+- Day board: counts per status, driver load and distance, a route map, and all orders.
+- **Re-optimize routes**: regroups the day's stops so each driver gets addresses close together.
+- Per order: history, reassign, reschedule, cancel (stock is returned).
+- Manage drivers: add, reset password, deactivate (their stops move to other drivers).
+
+**Admins** (`/admin/...`)
+
+- Staff accounts.
+- Products and inventory: add and edit products, adjust stock with a reason, stock history.
+- Discount codes: percent or amount off, with optional start, expiry, minimum order and usage
+  limit.
 
 ## Repository layout
 
-This folder lives at `application/` in the test-engine repo. The AWS infrastructure is in
-`../cloudformation/`.
-
-```
+```text
 application/
-├── frontend/            React + Vite app
-│   ├── src/api/         mockApi.js, realApi.js, catalog data, switch (index.js)
-│   ├── src/pages/       storefront, driver, and dispatch pages
-│   ├── src/components/  layout, product card, map, route guard, polling hook
-│   └── src/context/     cart and auth state
-├── deploy/
-│   └── systemd/         foodfast-api.service (for the future FastAPI backend)
-└── docs/api-contract.md Endpoints the FastAPI backend must implement
+├── backend/                 FastAPI app
+│   ├── app/                 routers/ (HTTP), services/ (business rules), models.py, schemas/
+│   ├── migrations/          Alembic: 0001 schema, 0002 seed products
+│   ├── tests/               pytest (Postgres + moto)
+│   ├── scripts/             setup-dev.sh, local-db.sh, local-aws.sh
+│   ├── requirements.txt     pinned with hashes (server); requirements-dev.txt adds test tools
+│   └── pyproject.toml
+├── frontend/                React app (src/lib/api.js is the API client)
+├── lambda/photo_resize/     handler.py, tests, build.sh (packages Pillow for Lambda)
+└── docs/api-contract.md
 ```
 
 ## Local development
 
-Requirements: **Node.js LTS** (22.12+ works; `.nvmrc` tracks the latest LTS) and npm.
+You need `python3` (any version from 3.9, only to bootstrap uv), Node.js 22.12+ and npm. Nothing
+is installed system-wide. Python 3.15, uv, PostgreSQL and a DynamoDB stand-in all go into
+`backend/.tools` and `backend/.venv`.
+
+```bash
+cd backend
+scripts/setup-dev.sh                     # once: uv, Python 3.15, Postgres binaries, .venv, .env
+scripts/local-db.sh start                # PostgreSQL on localhost:54329
+scripts/local-aws.sh start               # DynamoDB stand-in (moto) on localhost:54330, creates the cart table
+.venv/bin/python -m app.cli migrate      # create tables and the 20 products
+.venv/bin/python -m app.cli seed-demo    # demo staff and discount codes (below)
+.venv/bin/uvicorn app.main:app --reload --port 8000
+```
+
+In another terminal:
 
 ```bash
 cd frontend
-nvm use            # optional, picks up the latest LTS
 npm install
-npm run dev        # http://localhost:5173
+npm run dev                              # http://localhost:5173 (proxies /api to :8000)
 ```
 
-Other commands: `npm run build` (outputs `frontend/dist/`) and `npm run preview`.
+Locally, emails are printed by the API instead of sent. Photos are saved under
+`backend/.tools/photos` and are not resized. Settings are in `backend/.env`; see `.env.example`.
 
-### Mock API vs. real backend
+**Demo data** (`seed-demo`). The password for every account is `password123`.
 
-Configured with environment variables (see `frontend/.env.example`):
+| Username | Role |
+| --- | --- |
+| `driver1`, `driver2`, `driver3` | Driver |
+| `dispatcher` | Dispatcher |
+| `admin` | Admin |
 
-| Variable | Default | Meaning |
-| --- | --- | --- |
-| `VITE_USE_MOCK_API` | `true` | `false` makes the app call the FastAPI backend |
-| `VITE_API_BASE_URL` | `/api` | Base path for the real API |
+Discount codes: `WELCOME10` (10% off) and `SAVE5` ($5 off orders of $50 or more). Large Shrimp
+starts out of stock and Atlantic Salmon has only 8 units, so you can see both stock states.
 
-`npm run dev` proxies `/api` to `http://localhost:8000`, so a local FastAPI server works with
-`VITE_USE_MOCK_API=false npm run dev`. These variables are read **at build time**.
+### Tests
 
-> **Production builds:** the build runs on each server during deployment. It uses mock mode
-> until the backend is live. To switch to the real API, set the `UseMockApi` parameter of the
-> ALB stack to `false` (see below).
+```bash
+cd backend && .venv/bin/python -m pytest          # starts its own throwaway Postgres; AWS is mocked
+cd backend && .venv/bin/python -m pytest ../lambda/photo_resize/tests
+cd frontend && npm run build
+```
+
+**Other commands:** `scripts/local-db.sh stop|status|reset`, `scripts/local-aws.sh stop`,
+`python -m app.cli create-user admin <username> <email> "<Full Name>"` (prompts for a password),
+and `python -m app.cli send-emails`.
 
 ## Deploying to AWS
 
-Everything is provisioned by the CloudFormation templates in `../cloudformation/` (us-east-2).
-Deploy the stacks in this order:
+CloudFormation templates are in `../cloudformation/` (us-east-2). Deploy in this order:
 
-| Stack | Template | What it creates |
+| Stack | Template | Creates |
 | --- | --- | --- |
-| `CS-TestApp-VPC-Stack` | `cs-testapp-vpc.yaml` | VPC, public and private subnets, security groups, RDS subnet group |
-| `CS-TestApp-S3-Stack` | `cs-testapp-s3.yaml` | Delivery and Orders buckets |
+| `CS-TestApp-VPC-Stack` | `cs-testapp-vpc.yaml` | VPC, subnets, security groups, RDS subnet group |
+| `CS-TestApp-S3-Stack` | `cs-testapp-s3.yaml` | Delivery bucket (photos) and Orders bucket |
 | `CS-TestApp-DynamoDB-Stack` | `cs-testapp-dynamodb.yaml` | Cart table |
-| `CS-TestApp-DB-Stack` | `cs-testapp-db.yaml` | PostgreSQL on RDS (not used by the app yet) |
-| `CS-TestApp-ALB-Stack` | `cs-testapp-alb.yaml` | Load balancer, Auto Scaling Group, and the app servers |
+| `CS-TestApp-DB-Stack` | `cs-testapp-db.yaml` | PostgreSQL on RDS; password in Secrets Manager |
+| `CS-TestApp-Lambda-Stack` | `cs-testapp-lambda.yaml` | Photo-resize function |
+| `CS-TestApp-ALB-Stack` | `cs-testapp-alb.yaml` | Load balancer, Auto Scaling Group, the app, token signing secret |
+
+### Photo-resize Lambda
+
+The function needs Pillow, which can't be written inline in a template, so build a zip and
+upload it once. Build it again only when `handler.py` or `requirements.txt` changes:
+
+```bash
+cd lambda/photo_resize
+./build.sh s3://<a bucket you own in us-east-2>/lambda
+# prints CodeS3Bucket=... and CodeS3Key=lambda/photo-resize-<hash>.zip
+```
+
+Create or update `CS-TestApp-Lambda-Stack` with those two parameters. Lambda doesn't offer a
+Python 3.15 runtime yet, so the function runs on `python3.14`.
 
 ### How a deployment works
 
-CodePipeline takes the repository from GitHub and updates `CS-TestApp-ALB-Stack`, passing the
-source zip's location as the `ArtifactBucket` and `ArtifactKey` parameters. That changes the
-launch template, so the Auto Scaling Group replaces instances one at a time. Each new instance:
+CodePipeline updates `CS-TestApp-ALB-Stack` with the new source zip (`ArtifactBucket` and
+`ArtifactKey`). The Auto Scaling Group replaces instances one at a time. Each new instance:
 
-1. Installs Node.js (dnf package), nginx, and rsync, and starts nginx.
-2. Downloads the source zip from the pipeline's S3 bucket.
-3. Runs `npm ci && npm run build` in `application/frontend`.
-4. Copies `dist/` to `/var/www/foodfast` and reloads nginx.
-5. Signals CloudFormation. If any step fails, the rolling update stops and rolls back.
+1. Installs Node.js, nginx and uv. uv installs a standalone Python 3.15.
+2. Downloads the source zip.
+3. Installs the API's pinned, hash-checked packages (`backend/requirements.txt`).
+4. Runs database migrations. An advisory lock makes instances take turns.
+5. Builds the React app.
+6. Starts `foodfast-api` (uvicorn on 127.0.0.1:8000, as the `foodfast` user) and waits for
+   `/api/health`.
+7. Publishes the build to nginx and signals CloudFormation. If any step fails, the rolling
+   update stops and rolls back.
 
-nginx listens on port 3000 (`AppPort`) for load balancer traffic. It serves the React build,
-falls back to `index.html` so client-side routes like `/cart` work on refresh, and sends
-`/api/` to `127.0.0.1:8000`. Its configuration is written by the ALB template, not stored here.
-The load balancer health check requests `/`.
+The API reads its settings from `/etc/foodfast/api.env`, which the template writes:
 
-Instances are in public subnets with a public IP for outbound access (npm, the pipeline bucket,
-CloudFormation). Inbound traffic is allowed from the load balancer only.
+- the DB endpoint and secret ARN;
+- the cart table, the Delivery bucket and the Lambda name;
+- the JWT secret ARN;
+- the SES sender.
 
-### ALB stack parameters that affect the app
+It fetches the database password from Secrets Manager. It fetches it again automatically when
+RDS rotates the password.
+
+### ALB stack parameters for the app
 
 | Parameter | Default | Meaning |
 | --- | --- | --- |
-| `AppSubdir` | `application/frontend` | Folder in the repo that holds the front end's `package.json` |
-| `UseMockApi` | `true` | `false` builds the front end against the real API at `/api` |
-| `NodeMajorVersion` | `22` | Node.js major version installed with dnf (`22` or `24`) |
-| `CertificateArn` | *(empty)* | ACM certificate for HTTPS on the load balancer |
-| `AppPort` | `3000` | Port nginx listens on. Must match `AppPort` in the VPC stack |
+| `EmailSender` | *(empty)* | e.g. `Food Fast <orders@example.com>`. Empty means emails are only logged. |
+| `SesIdentity` | *(empty)* | Address or domain to register in SES (an address gets a verification email) |
+| `AppBaseUrl` | *(empty)* | Site URL for email links; defaults to the load balancer address |
+| `SeedDemoUsers` | `false` | `true` creates the demo staff with password `password123`. Class demos only. |
+| `PhotoResizeFunctionName` | `cs-testapp-photo-resize` | Must match the Lambda stack |
+| `DbStackName` | `CS-TestApp-DB-Stack` | Where the database endpoint and secret come from |
+| `HealthCheckPath` | `/api/health` | 200 only when the API can reach the database |
+| `CertificateArn` | *(empty)* | ACM certificate for HTTPS; HTTP then redirects to HTTPS |
 
-Browse to the `AppURL` output of the ALB stack.
+**First admin account.** With `SeedDemoUsers=false`, open a shell on an instance with Session
+Manager and run:
 
-### HTTPS
+```bash
+sudo runuser -u foodfast -- bash -c 'cd /opt/cs-testapp/current/application/backend && set -a && source /etc/foodfast/api.env && .venv/bin/python -m app.cli create-user admin <username> <email> "<Full Name>"'
+```
 
-The load balancer handles HTTPS, so the servers only speak plain HTTP. Without a certificate the
-site is served over HTTP. To turn on HTTPS you need a domain: request a certificate for it in
-AWS Certificate Manager (us-east-2), point the domain at the load balancer, and set
-`CertificateArn`. The load balancer then listens on 443 and redirects HTTP to HTTPS.
+**SES sandbox.** New SES accounts can only send to verified addresses. Verify the test
+recipients too, or request production access in the SES console.
 
 ### Troubleshooting an instance
 
-Open a shell with Session Manager (EC2 console > Connect > Session Manager, or the command in
-the stack's `ShellAccess` output). The deploy log is in `/var/log/cfn-init-cmd.log` and
-`/var/log/cfn-init.log`. nginx logs are in `/var/log/nginx/`.
+Open a shell with Session Manager. The `ShellAccess` output of the ALB stack lists the
+instances.
 
-## Backend (future)
-
-The backend is not part of this phase. Its contract is in [`docs/api-contract.md`](docs/api-contract.md).
-Already in place:
-
-- nginx sends `/api/*` to `http://127.0.0.1:8000/api/*` (until the backend runs, those requests
-  return 502)
-- `deploy/systemd/foodfast-api.service` runs `uvicorn app.main:app` from
-  `/opt/foodfast/backend`, reading config (RDS `DATABASE_URL`, JWT secret) from
-  `/etc/foodfast/api.env`
-- The RDS database, and security groups that let the app servers reach it on port 5432
-
-Still to add to the ALB template when the backend is built:
-
-- Install Python 3.12 (Amazon Linux 2023 ships 3.9), create the virtualenv, and install the
-  backend's dependencies:
-
-  ```bash
-  sudo dnf install -y python3.12 python3.12-pip
-  python3.12 -m venv /opt/foodfast/backend/.venv
-  ```
-
-- Import the DB stack's endpoint and secret ARN, allow the instance role
-  `secretsmanager:GetSecretValue` on that secret, and write `/etc/foodfast/api.env`
-- Install and start `foodfast-api.service`
-
-Then set `UseMockApi` to `false` and the UI will call the real API with no code changes.
+| What | Where |
+| --- | --- |
+| Deploy log | `/var/log/cfn-init-cmd.log` |
+| API log | `journalctl -u foodfast-api` |
+| nginx | `/var/log/nginx/` |
+| API health | `curl localhost:8000/api/health` |
+| Photo-resize log | CloudWatch log group `/aws/lambda/cs-testapp-photo-resize` |
 
 ## Notes and limitations
 
-- Mock data lives in the browser's `localStorage` (per browser, not shared between users).
-- The route map loads OpenStreetMap tiles from the internet. The server and browsers need outbound
-  access to `tile.openstreetmap.org`. OSM's tile policy is for light use, so use a tile provider for production.
-- Product images are generated SVG placeholders, so replace them with real photos later.
-- Auth in mock mode is for demonstration only. The real backend must hash passwords and issue JWTs.
+- **Geocoding is simulated.** Coordinates are derived from a hash of the address, within about
+  15 km of the warehouse. Routes are therefore realistic in shape but not real. Swap in a
+  geocoder in `backend/app/services/geocode.py`.
+- **Payment is mocked.** No card details are collected.
+- **Rate limits** (sign-in, sign-up, tracking) are counted in memory per API process. With
+  several instances the real limit is higher than configured.
+- **Map tiles** come from OpenStreetMap. Their tile policy is for light use; use a commercial
+  tile provider for production.
+- **Product images** are generated placeholders unless a product has an `imageUrl`.

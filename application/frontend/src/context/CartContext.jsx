@@ -1,53 +1,119 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { api } from '../lib/api.js';
+import { useAuth } from './AuthContext.jsx';
+
+// The cart lives on the server (DynamoDB); the browser only remembers its id.
+// A signed-in customer who started a cart as a guest keeps it: the API adopts it on first use.
 
 const CartContext = createContext(null);
-const STORAGE_KEY = 'foodfast.cart.v1';
+const STORAGE_KEY = 'foodfast.cartId.v1';
 
 export function CartProvider({ children }) {
-  // items: [{ product, quantity }]
-  const [items, setItems] = useState(() => {
-    try {
-      return JSON.parse(localStorage.getItem(STORAGE_KEY)) ?? [];
-    } catch {
-      return [];
+  const { user } = useAuth();
+  const [cart, setCart] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const cartIdRef = useRef(localStorage.getItem(STORAGE_KEY));
+  const previousUser = useRef(user?.id ?? null);
+
+  const remember = useCallback((next) => {
+    cartIdRef.current = next?.cartId ?? null;
+    if (cartIdRef.current) localStorage.setItem(STORAGE_KEY, cartIdRef.current);
+    else localStorage.removeItem(STORAGE_KEY);
+    setCart(next);
+  }, []);
+
+  const forget = useCallback(() => remember(null), [remember]);
+
+  const refresh = useCallback(async () => {
+    const id = cartIdRef.current;
+    if (!id) {
+      setCart(null);
+      setLoading(false);
+      return null;
     }
-  });
+    try {
+      const fresh = await api.getCart(id);
+      if (fresh.status !== 'open') {
+        forget();
+        return null;
+      }
+      setCart(fresh);
+      return fresh;
+    } catch {
+      // Expired, ordered elsewhere, or belongs to another account: start over.
+      forget();
+      return null;
+    } finally {
+      setLoading(false);
+    }
+  }, [forget]);
 
   useEffect(() => {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(items));
-  }, [items]);
+    refresh();
+  }, [refresh]);
 
-  const addItem = useCallback((product, quantity = 1) => {
-    setItems((prev) => {
-      const existing = prev.find((i) => i.product.id === product.id);
-      if (existing) {
-        return prev.map((i) =>
-          i.product.id === product.id ? { ...i, quantity: i.quantity + quantity } : i,
-        );
+  // Signing out leaves the customer's cart with their account; signing in adopts a guest cart.
+  useEffect(() => {
+    const id = user?.id ?? null;
+    if (previousUser.current && !id) forget();
+    else if (id !== previousUser.current) refresh();
+    previousUser.current = id;
+  }, [user, forget, refresh]);
+
+  const ensureCart = useCallback(async () => {
+    if (cartIdRef.current) return cartIdRef.current;
+    const created = await api.createCart();
+    remember(created);
+    return created.cartId;
+  }, [remember]);
+
+  // Runs a cart change; if the cart has gone (expired or already ordered) retries once on a new one.
+  const mutate = useCallback(
+    async (change) => {
+      const id = await ensureCart();
+      try {
+        const next = await change(id);
+        remember(next);
+        return next;
+      } catch (err) {
+        if (err.status === 404 || err.status === 403 || (err.status === 409 && /already been ordered/.test(err.message))) {
+          forget();
+          const fresh = await ensureCart();
+          const next = await change(fresh);
+          remember(next);
+          return next;
+        }
+        throw err;
       }
-      return [...prev, { product, quantity }];
-    });
-  }, []);
+    },
+    [ensureCart, remember, forget],
+  );
 
-  const setQuantity = useCallback((productId, quantity) => {
-    setItems((prev) =>
-      quantity <= 0
-        ? prev.filter((i) => i.product.id !== productId)
-        : prev.map((i) => (i.product.id === productId ? { ...i, quantity } : i)),
-    );
-  }, []);
+  const addItem = useCallback((productId, quantity = 1) => mutate((id) => api.addToCart(id, productId, quantity)), [mutate]);
+  const setQuantity = useCallback(
+    (productId, quantity) => mutate((id) => api.setCartQuantity(id, productId, quantity)),
+    [mutate],
+  );
+  const removeItem = useCallback((productId) => mutate((id) => api.removeFromCart(id, productId)), [mutate]);
 
-  const removeItem = useCallback((productId) => {
-    setItems((prev) => prev.filter((i) => i.product.id !== productId));
-  }, []);
-
-  const clear = useCallback(() => setItems([]), []);
-
-  const value = useMemo(() => {
-    const count = items.reduce((s, i) => s + i.quantity, 0);
-    const subtotal = items.reduce((s, i) => s + i.quantity * i.product.price, 0);
-    return { items, count, subtotal, addItem, setQuantity, removeItem, clear };
-  }, [items, addItem, setQuantity, removeItem, clear]);
+  const value = useMemo(
+    () => ({
+      cart,
+      cartId: cart?.cartId ?? null,
+      lines: cart?.lines ?? [],
+      count: cart?.itemCount ?? 0,
+      subtotal: cart?.subtotal ?? 0,
+      canCheckout: cart?.canCheckout ?? false,
+      loading,
+      addItem,
+      setQuantity,
+      removeItem,
+      refresh,
+      forget,
+      replaceCart: remember, // replace the current cart (e.g. after reordering)
+    }),
+    [cart, loading, addItem, setQuantity, removeItem, refresh, forget, remember],
+  );
 
   return <CartContext.Provider value={value}>{children}</CartContext.Provider>;
 }

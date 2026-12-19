@@ -3,17 +3,18 @@ AWSTemplateFormatVersion: '2010-09-09'
 Description: >-
   CS-TestApp (deploy as stack CS-TestApp-ALB-Stack) - internet-facing
   Application Load Balancer and an Auto Scaling Group (t3.micro, Amazon Linux
-  2023, us-east-2) serving the Food Fast web app (application/frontend in the
-  test-engine repo) with nginx, in the public subnets of CS-TestApp-VPC-Stack
-  (cs-testapp-vpc.yaml), with access to the buckets in CS-TestApp-S3-Stack
-  (cs-testapp-s3.yaml) and read/write access to the cart table in
-  CS-TestApp-DynamoDB-Stack (cs-testapp-dynamodb.yaml). All three stacks must
-  be deployed first.
+  2023, us-east-2) running the Food Fast web app from the test-engine repo:
+  nginx serves the React build (application/frontend) on AppPort and proxies
+  /api/ to the Python 3.15 FastAPI backend (application/backend) on
+  127.0.0.1:8000. The backend uses PostgreSQL in CS-TestApp-DB-Stack, the cart
+  table in CS-TestApp-DynamoDB-Stack, the Delivery bucket in CS-TestApp-S3-Stack
+  for delivery photos, the photo-resize Lambda function (CS-TestApp-Lambda-Stack)
+  and Amazon SES for order emails. Deploy the VPC, S3, DynamoDB, DB and Lambda
+  stacks first.
   Deployed by CodePipeline (CloudFormation only). Each pipeline run passes the
   new source artifact location; that changes the launch template, so the Auto
   Scaling Group does a rolling replacement. New instances pull the source at
-  boot, build the React app, and nginx serves the build on AppPort, sending
-  /api/ to the backend on 127.0.0.1:8000.
+  boot, build both apps, run database migrations and start the API.
 
 Metadata:
   AWS::CloudFormation::Interface:
@@ -21,9 +22,11 @@ Metadata:
       - Label: { default: Set by CodePipeline (parameter overrides) }
         Parameters: [ArtifactBucket, ArtifactKey]
       - Label: { default: Stacks this depends on }
-        Parameters: [VpcStackName, S3StackName, DynamoDbStackName]
+        Parameters: [VpcStackName, S3StackName, DynamoDbStackName, DbStackName, PhotoResizeFunctionName]
       - Label: { default: Instance and app }
-        Parameters: [InstanceType, LatestAmiId, NodeMajorVersion, AppPort, AppSubdir, UseMockApi]
+        Parameters: [InstanceType, LatestAmiId, NodeMajorVersion, PythonVersion, AppPort, AppSubdir, BackendSubdir, AppBaseUrl, SeedDemoUsers]
+      - Label: { default: Email (Amazon SES) }
+        Parameters: [EmailSender, SesIdentity]
       - Label: { default: Auto Scaling }
         Parameters: [MinSize, MaxSize, ScaleUpCpuPercent, ScaleDownCpuPercent, HealthCheckGracePeriod]
       - Label: { default: Load balancer }
@@ -40,6 +43,9 @@ Conditions:
   HasArtifact: !And
     - !Not [!Equals [!Ref ArtifactBucket, '']]
     - !Not [!Equals [!Ref ArtifactKey, '']]
+  HasEmailSender: !Not [!Equals [!Ref EmailSender, '']]
+  HasSesIdentity: !Not [!Equals [!Ref SesIdentity, '']]
+  HasAppBaseUrl: !Not [!Equals [!Ref AppBaseUrl, '']]
 
 Parameters:
   # ---- Set by CodePipeline ----
@@ -68,6 +74,15 @@ Parameters:
     Type: String
     Default: CS-TestApp-DynamoDB-Stack
     Description: Name of the deployed cs-testapp-dynamodb.yaml stack, case-sensitive (its cart table name and ARN are imported here).
+  DbStackName:
+    Type: String
+    Default: CS-TestApp-DB-Stack
+    Description: Name of the deployed cs-testapp-db.yaml stack, case-sensitive (its endpoint, database name and password secret are imported here).
+  PhotoResizeFunctionName:
+    Type: String
+    Default: cs-testapp-photo-resize
+    AllowedPattern: '^[A-Za-z0-9_-]{1,64}$'
+    Description: FunctionName of the photo-resize Lambda (cs-testapp-lambda.yaml). Drivers' photo uploads fail until it exists.
 
   # ---- Instance and app ----
   InstanceType:
@@ -86,17 +101,47 @@ Parameters:
     Type: Number
     Default: 3000
     Description: Port nginx listens on for load balancer traffic (plain HTTP). Must match AppPort in cs-testapp-vpc.yaml.
+  PythonVersion:
+    Type: String
+    Default: '3.15'
+    AllowedValues: ['3.15']
+    Description: Python for the API, installed per instance by uv (standalone build, not the system Python).
   AppSubdir:
     Type: String
     Default: application/frontend
     Description: Folder in the repo that holds the front end's package.json.
-  UseMockApi:
+  BackendSubdir:
     Type: String
-    Default: 'true'
+    Default: application/backend
+    Description: Folder in the repo that holds the API's requirements.txt.
+  AppBaseUrl:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^https?://[A-Za-z0-9.-]+(:[0-9]+)?$'
+    Description: Public site URL used in email links (e.g. https://shop.example.com). Leave empty to use the load balancer's address.
+  SeedDemoUsers:
+    Type: String
+    Default: 'false'
     AllowedValues: ['true', 'false']
     Description: >-
-      'true' builds the front end with the in-browser mock API (no backend needed).
-      'false' makes it call the FastAPI backend at /api. Read at build time, so changing it rolls the instances.
+      'true' creates demo staff (driver1-3, dispatcher, admin) with the password password123 and two discount
+      codes. For class demos only: anyone who knows the password can sign in. Otherwise create the first admin
+      with app.cli create-user (see the runbook).
+
+  # ---- Email ----
+  EmailSender:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^[^<>]*<?[^@\s<>]+@[^@\s<>]+>?$'
+    Description: >-
+      From address for order emails, e.g. 'Food Fast <orders@example.com>'. Must be verified in SES (see SesIdentity).
+      Leave empty to only log emails on the instance instead of sending them.
+  SesIdentity:
+    Type: String
+    Default: ''
+    Description: >-
+      Optional email address or domain to register as an SES identity (an address gets a verification email; a
+      domain needs the DKIM DNS records shown in the SES console). Leave empty if it is already verified.
 
   # ---- Auto Scaling ----
   MinSize:
@@ -123,18 +168,18 @@ Parameters:
     Description: Remove an instance when average CPU stays below this % for 5 consecutive minutes. Keep it well below ScaleUpCpuPercent.
   HealthCheckGracePeriod:
     Type: Number
-    Default: 300
+    Default: 900
     MinValue: 0
-    Description: Seconds after launch before ALB health checks can mark an instance unhealthy (covers npm install and build).
+    Description: Seconds after launch before ALB health checks can mark an instance unhealthy (covers installing Python, the API and the React build).
 
   # ---- Load balancer ----
   HealthCheckPath:
     Type: String
-    Default: /
-    Description: Path the ALB probes. Point this at a real endpoint (e.g. /health) if your app has one.
+    Default: /api/health
+    Description: Path the ALB probes. /api/health answers 200 only when the API is up and can reach the database.
   HealthCheckMatcher:
     Type: String
-    Default: 200-399
+    Default: '200'
     Description: HTTP codes that count as healthy (e.g. 200 or 200-399).
   CertificateArn:
     Type: String
@@ -272,6 +317,25 @@ Resources:
                       - ${BucketArn}/*
                       - BucketArn:
                           Fn::ImportValue: !Sub ${S3StackName}-OrdersBucketArn
+        - PolicyName: CS-TestApp-EC2-Api
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              # The database password (RDS-managed, rotated) and the token signing key.
+              - Sid: ReadAppSecrets
+                Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource:
+                  - Fn::ImportValue: !Sub ${DbStackName}-MasterUserSecretArn
+                  - !Ref JwtSecret
+              - Sid: InvokePhotoResize
+                Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !Sub arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${PhotoResizeFunctionName}
+              - Sid: SendOrderEmail
+                Effect: Allow
+                Action: [ses:SendEmail, ses:SendRawEmail]
+                Resource: !Sub arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:identity/*
         # Item-level access to the cart table only. Scan is left out on purpose:
         # it reads the whole table and burns through the free-tier read capacity.
         - PolicyName: CS-TestApp-EC2-CartTable
@@ -298,6 +362,35 @@ Resources:
     Properties:
       Roles: [!Ref InstanceRole]
 
+  # ---------------------------------------------------------------- App secrets and email
+  # Key that signs sign-in tokens, shared by every instance. Generated once; the
+  # app reads it at startup. Changing it signs everyone out.
+  JwtSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      # <stack name>-jwt-<first part of the stack id>: predictable for IAM
+      # (CS-TestApp-ALB-Stack-*), but new for a re-created stack, so it never
+      # collides with a deleted secret that is still in its recovery window.
+      Name: !Sub
+        - ${AWS::StackName}-jwt-${StackIdPart}
+        - StackIdPart: !Select [0, !Split ['-', !Select [2, !Split ['/', !Ref AWS::StackId]]]]
+      Description: Food Fast API token signing key (generated).
+      GenerateSecretString:
+        SecretStringTemplate: '{}'
+        GenerateStringKey: secret
+        PasswordLength: 64
+        ExcludePunctuation: true
+      Tags:
+        - { Key: Name, Value: CS-TestApp-JWT }
+
+  # SES starts in the sandbox: until production access is granted, it only
+  # delivers to verified addresses.
+  SesEmailIdentity:
+    Type: AWS::SES::EmailIdentity
+    Condition: HasSesIdentity
+    Properties:
+      EmailIdentity: !Ref SesIdentity
+
   # ---------------------------------------------------------------- Launch template
   # cfn-init reads its configuration from this resource's Metadata. New
   # instances run the full config set at boot and pull the current artifact.
@@ -311,8 +404,8 @@ Resources:
         setup:
           files:
             # nginx serves the React build and proxies /api/ to the FastAPI
-            # backend (not built yet: /api/ returns 502 until it runs on :8000).
-            # The ALB terminates HTTPS, so nginx only speaks plain HTTP.
+            # backend on 127.0.0.1:8000. The ALB terminates HTTPS, so nginx only
+            # speaks plain HTTP.
             /etc/nginx/conf.d/foodfast.conf:
               content: !Sub |
                 server {
@@ -330,6 +423,8 @@ Resources:
                     gzip_types text/css application/javascript application/json image/svg+xml;
 
                     location /api/ {
+                        # Delivery photos are up to 10 MB.
+                        client_max_body_size 12m;
                         proxy_pass http://127.0.0.1:8000;
                         proxy_http_version 1.1;
                         proxy_set_header Host              $host;
@@ -354,11 +449,45 @@ Resources:
               mode: '000644'
               owner: root
               group: root
+            # The API runs as the unprivileged foodfast user, only on localhost.
+            /etc/systemd/system/foodfast-api.service:
+              content: !Sub |
+                [Unit]
+                Description=Food Fast API (FastAPI on uvicorn)
+                After=network-online.target
+                Wants=network-online.target
+
+                [Service]
+                User=foodfast
+                Group=foodfast
+                WorkingDirectory=/opt/cs-testapp/current/${BackendSubdir}
+                EnvironmentFile=/etc/foodfast/api.env
+                Environment=PYTHONDONTWRITEBYTECODE=1
+                # nginx and the ALB add X-Forwarded-For; the app reads it itself (TRUSTED_PROXY_HOPS).
+                ExecStart=/opt/cs-testapp/current/${BackendSubdir}/.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000 --workers 2 --no-proxy-headers --no-server-header
+                Restart=always
+                RestartSec=3
+                NoNewPrivileges=true
+                ProtectSystem=strict
+                ProtectHome=true
+                PrivateTmp=true
+                PrivateDevices=true
+                ProtectKernelTunables=true
+                ProtectKernelModules=true
+                ProtectControlGroups=true
+                RestrictSUIDSGID=true
+
+                [Install]
+                WantedBy=multi-user.target
+              mode: '000644'
+              owner: root
+              group: root
             /opt/cs-testapp/deploy.sh:
               content: |
                 #!/bin/bash
-                # Pulls the pipeline's source zip from S3, builds the React app and
-                # publishes it to the nginx web root.
+                # Pulls the pipeline's source zip from S3, installs the API's Python
+                # packages, runs database migrations, builds the React app, then
+                # switches nginx and the API to the new release.
                 set -euo pipefail
                 source /etc/cs-testapp/release.env
                 if [ -z "${ARTIFACT_BUCKET:-}" ] || [ -z "${ARTIFACT_KEY:-}" ]; then
@@ -374,20 +503,45 @@ Resources:
                 aws s3 cp "s3://$ARTIFACT_BUCKET/$ARTIFACT_KEY" /tmp/cs-testapp.zip --region "$AWS_REGION" --only-show-errors
                 unzip -q -o /tmp/cs-testapp.zip -d "$REL"
                 rm -f /tmp/cs-testapp.zip
-                APP="$REL/$APP_SUBDIR"
-                if [ ! -f "$APP/package.json" ]; then
-                  # Fail the deploy (and the rolling update) rather than go live with no site.
-                  echo "No package.json in $APP - check the AppSubdir parameter" >&2
-                  exit 1
-                fi
-                cd "$APP"
-                # VITE_* settings are read at build time.
-                export VITE_USE_MOCK_API VITE_API_BASE_URL
+                FRONTEND="$REL/$APP_SUBDIR"
+                BACKEND="$REL/$BACKEND_SUBDIR"
+                # Fail the deploy (and the rolling update) rather than go live half-built.
+                [ -f "$FRONTEND/package.json" ] || { echo "No package.json in $FRONTEND - check AppSubdir" >&2; exit 1; }
+                [ -f "$BACKEND/requirements.txt" ] || { echo "No requirements.txt in $BACKEND - check BackendSubdir" >&2; exit 1; }
+
+                # ---- API: Python packages (pinned, hash-checked) and migrations
+                export UV_PYTHON_INSTALL_DIR="$BASE/python" UV_CACHE_DIR="$BASE/uv-cache" UV_PYTHON_PREFERENCE=only-managed UV_NO_MODIFY_PATH=1
+                /opt/uv/bin/uv venv --python "$PYTHON_VERSION" "$BACKEND/.venv"
+                /opt/uv/bin/uv pip sync --python "$BACKEND/.venv/bin/python" --require-hashes "$BACKEND/requirements.txt"
+                run_api_cli() {
+                  # Runs "python -m app.cli ..." as the app user with the API's settings.
+                  runuser -u foodfast -- env -C "$BACKEND" bash -c 'set -a; source /etc/foodfast/api.env; set +a; exec .venv/bin/python -m app.cli "$@"' cli "$@"
+                }
+                # Migrations take a Postgres advisory lock, so instances deploying together take turns.
+                run_api_cli migrate
+                if [ "$SEED_DEMO_USERS" = "true" ]; then run_api_cli seed-demo; fi
+
+                # ---- Web: React build (API base path /api is the default)
+                cd "$FRONTEND"
                 npm ci --no-audit --no-fund
                 npm run build
-                rsync -a --delete "$APP/dist/" "$WEB_ROOT/"
-                chown -R nginx:nginx "$WEB_ROOT"
+
+                # ---- Switch to the new release
                 ln -sfn "$REL" "$BASE/current"
+                systemctl daemon-reload
+                systemctl enable foodfast-api
+                systemctl restart foodfast-api
+                for i in $(seq 1 45); do
+                  if curl -fsS -o /dev/null http://127.0.0.1:8000/api/health; then break; fi
+                  if [ "$i" -eq 45 ]; then
+                    echo "API did not become healthy" >&2
+                    journalctl -u foodfast-api -n 50 --no-pager >&2 || true
+                    exit 1
+                  fi
+                  sleep 2
+                done
+                rsync -a --delete "$FRONTEND/dist/" "$WEB_ROOT/"
+                chown -R nginx:nginx "$WEB_ROOT"
                 nginx -t
                 systemctl reload nginx
                 ls -1dt "$BASE"/releases/* | tail -n +4 | xargs -r rm -rf
@@ -405,31 +559,82 @@ Resources:
                   echo '/swapfile swap swap defaults 0 0' >> /etc/fstab
                 fi
             02_packages:
-              command: !Sub dnf install -y nodejs${NodeMajorVersion} nodejs${NodeMajorVersion}-npm unzip rsync nginx
+              command: !Sub dnf install -y nodejs${NodeMajorVersion} nodejs${NodeMajorVersion}-npm unzip rsync nginx python3-pip
             03_web_root:
               command: mkdir -p /var/www/foodfast && chown nginx:nginx /var/www/foodfast
             04_nginx:
               command: nginx -t && systemctl enable --now nginx
+            05_app_user:
+              command: id foodfast >/dev/null 2>&1 || useradd --system --home-dir /opt/cs-testapp --no-create-home --shell /sbin/nologin foodfast
+            # uv (pinned) installs a standalone Python for the API; the system Python is left alone.
+            06_uv:
+              command: |
+                if [ ! -x /opt/uv/bin/uv ]; then
+                  python3 -m venv /opt/uv
+                  /opt/uv/bin/pip install --quiet --disable-pip-version-check uv==0.14.0
+                fi
+            07_python:
+              command: !Sub UV_PYTHON_INSTALL_DIR=/opt/cs-testapp/python UV_NO_MODIFY_PATH=1 /opt/uv/bin/uv python install --no-bin ${PythonVersion}
 
         deploy:
           files:
             /etc/cs-testapp/release.env:
-              content:
-                Fn::Sub:
-                  - |
-                    ARTIFACT_BUCKET=${ArtifactBucket}
-                    ARTIFACT_KEY=${ArtifactKey}
-                    APP_SUBDIR=${AppSubdir}
-                    AWS_REGION=${AWS::Region}
-                    PORT=${AppPort}
-                    CART_TABLE_NAME=${CartTableName}
-                    VITE_USE_MOCK_API=${UseMockApi}
-                    VITE_API_BASE_URL=/api
-                  - CartTableName:
-                      Fn::ImportValue: !Sub ${DynamoDbStackName}-CartTableName
+              content: !Sub |
+                ARTIFACT_BUCKET=${ArtifactBucket}
+                ARTIFACT_KEY=${ArtifactKey}
+                APP_SUBDIR=${AppSubdir}
+                BACKEND_SUBDIR=${BackendSubdir}
+                PYTHON_VERSION=${PythonVersion}
+                SEED_DEMO_USERS=${SeedDemoUsers}
+                AWS_REGION=${AWS::Region}
               mode: '000644'
               owner: root
               group: root
+            # API settings (app/config.py). Only secret ARNs are stored here; the
+            # app reads the values from Secrets Manager.
+            /etc/foodfast/api.env:
+              content:
+                Fn::Sub:
+                  - |
+                    DB_HOST="${DbHost}"
+                    DB_PORT="${DbPort}"
+                    DB_NAME="${DbName}"
+                    DB_SECRET_ARN="${DbSecretArn}"
+                    DB_SSLMODE="require"
+                    AWS_REGION="${AWS::Region}"
+                    CART_TABLE_NAME="${CartTableName}"
+                    PHOTO_BUCKET="${PhotoBucket}"
+                    PHOTO_RESIZE_FUNCTION="${PhotoResizeFunctionName}"
+                    JWT_SECRET_ARN="${JwtSecret}"
+                    EMAIL_BACKEND="${EmailBackend}"
+                    EMAIL_SENDER="${Sender}"
+                    APP_BASE_URL="${BaseUrl}"
+                    TRUSTED_PROXY_HOPS="2"
+                    FOODFAST_ENV_FILE=""
+                  - DbHost:
+                      Fn::ImportValue: !Sub ${DbStackName}-DBEndpoint
+                    DbPort:
+                      Fn::ImportValue: !Sub ${DbStackName}-DBPort
+                    DbName:
+                      Fn::ImportValue: !Sub ${DbStackName}-DBName
+                    DbSecretArn:
+                      Fn::ImportValue: !Sub ${DbStackName}-MasterUserSecretArn
+                    CartTableName:
+                      Fn::ImportValue: !Sub ${DynamoDbStackName}-CartTableName
+                    PhotoBucket:
+                      Fn::ImportValue: !Sub ${S3StackName}-DeliveryBucketName
+                    EmailBackend: !If [HasEmailSender, ses, log]
+                    Sender: !If [HasEmailSender, !Ref EmailSender, 'Food Fast <orders@foodfast.example>']
+                    BaseUrl: !If
+                      - HasAppBaseUrl
+                      - !Ref AppBaseUrl
+                      - !If
+                        - HasCertificate
+                        - !Sub https://${ApplicationLoadBalancer.DNSName}
+                        - !Sub http://${ApplicationLoadBalancer.DNSName}
+              mode: '000640'
+              owner: root
+              group: foodfast
           commands:
             01_deploy:
               command: /opt/cs-testapp/deploy.sh
@@ -473,14 +678,14 @@ Resources:
     CreationPolicy:
       ResourceSignal:
         Count: !Ref MinSize
-        Timeout: PT15M
+        Timeout: PT25M
     UpdatePolicy:
       AutoScalingRollingUpdate:
         # Launch one new instance, wait for its cfn-signal, then retire an old
         # one, so the app stays up during a deploy.
         MinInstancesInService: 1
         MaxBatchSize: 1
-        PauseTime: PT10M
+        PauseTime: PT25M
         WaitOnResourceSignals: true
         SuspendProcesses:
           - HealthCheck
@@ -592,6 +797,15 @@ Outputs:
     Value: !Ref AutoScalingGroup
     Export:
       Name: !Sub ${AWS::StackName}-AutoScalingGroupName
+  ApiHealthURL:
+    Description: API health check through the ALB (200 when the API can reach the database).
+    Value: !If
+      - HasCertificate
+      - !Sub https://${ApplicationLoadBalancer.DNSName}/api/health
+      - !Sub http://${ApplicationLoadBalancer.DNSName}/api/health
+  JwtSecretArn:
+    Description: Secrets Manager secret holding the token signing key.
+    Value: !Ref JwtSecret
   DeployedArtifact:
     Description: Source artifact currently deployed ('none' when no artifact was supplied).
     Value: !If [HasArtifact, !Ref ArtifactKey, none]

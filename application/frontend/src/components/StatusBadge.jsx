@@ -5,6 +5,8 @@ const CLASS_BY_STATUS = {
   'Picked Up': 'status-picked',
   'Out for Delivery': 'status-out',
   Delivered: 'status-delivered',
+  'Not Delivered': 'status-failed',
+  Cancelled: 'status-cancelled',
 };
 
 export default function StatusBadge({ status }) {
