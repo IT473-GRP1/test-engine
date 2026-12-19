@@ -6,5 +6,3 @@ dist/
 .DS_Store
 __pycache__/
 .venv/
-# NOTE: deploy/certs/ is intentionally NOT ignored. The long-lived self-signed cert and key
-# are committed so every server gets the same certificate (see README).

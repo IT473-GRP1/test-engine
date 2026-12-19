@@ -3,15 +3,17 @@ AWSTemplateFormatVersion: '2010-09-09'
 Description: >-
   CS-TestApp (deploy as stack CS-TestApp-ALB-Stack) - internet-facing
   Application Load Balancer and an Auto Scaling Group (t3.micro, Amazon Linux
-  2023, us-east-2) running the test-engine Node.js app in the public subnets of
-  CS-TestApp-VPC-Stack (cs-testapp-vpc.yaml), with access to the buckets in
-  CS-TestApp-S3-Stack (cs-testapp-s3.yaml) and read/write access to the cart
-  table in CS-TestApp-DynamoDB-Stack (cs-testapp-dynamodb.yaml). All three
-  stacks must be deployed first.
-  This stack replaces the single-instance cs-testapp-ec2.yaml. Deployed by
-  CodePipeline (CloudFormation only). Each pipeline run passes the new source
-  artifact location; that changes the launch template, so the Auto Scaling
-  Group does a rolling replacement and new instances pull the new code at boot.
+  2023, us-east-2) serving the Food Fast web app (application/frontend in the
+  test-engine repo) with nginx, in the public subnets of CS-TestApp-VPC-Stack
+  (cs-testapp-vpc.yaml), with access to the buckets in CS-TestApp-S3-Stack
+  (cs-testapp-s3.yaml) and read/write access to the cart table in
+  CS-TestApp-DynamoDB-Stack (cs-testapp-dynamodb.yaml). All three stacks must
+  be deployed first.
+  Deployed by CodePipeline (CloudFormation only). Each pipeline run passes the
+  new source artifact location; that changes the launch template, so the Auto
+  Scaling Group does a rolling replacement. New instances pull the source at
+  boot, build the React app, and nginx serves the build on AppPort, sending
+  /api/ to the backend on 127.0.0.1:8000.
 
 Metadata:
   AWS::CloudFormation::Interface:
@@ -21,7 +23,7 @@ Metadata:
       - Label: { default: Stacks this depends on }
         Parameters: [VpcStackName, S3StackName, DynamoDbStackName]
       - Label: { default: Instance and app }
-        Parameters: [InstanceType, LatestAmiId, NodeMajorVersion, AppPort, AppSubdir]
+        Parameters: [InstanceType, LatestAmiId, NodeMajorVersion, AppPort, AppSubdir, UseMockApi]
       - Label: { default: Auto Scaling }
         Parameters: [MinSize, MaxSize, ScaleUpCpuPercent, ScaleDownCpuPercent, HealthCheckGracePeriod]
       - Label: { default: Load balancer }
@@ -83,11 +85,18 @@ Parameters:
   AppPort:
     Type: Number
     Default: 3000
-    Description: Port the app listens on (exported to the app as PORT). Must match AppPort in cs-testapp-vpc.yaml.
+    Description: Port nginx listens on for load balancer traffic (plain HTTP). Must match AppPort in cs-testapp-vpc.yaml.
   AppSubdir:
     Type: String
-    Default: '.'
-    Description: Folder in the repo that holds package.json ('.' = repo root).
+    Default: application/frontend
+    Description: Folder in the repo that holds the front end's package.json.
+  UseMockApi:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: >-
+      'true' builds the front end with the in-browser mock API (no backend needed).
+      'false' makes it call the FastAPI backend at /api. Read at build time, so changing it rolls the instances.
 
   # ---- Auto Scaling ----
   MinSize:
@@ -175,6 +184,7 @@ Resources:
       Tags:
         - { Key: Name, Value: CS-TestApp-TG }
 
+  # With a certificate, HTTP redirects to HTTPS; without one, HTTP serves the app.
   HTTPListener:
     Type: AWS::ElasticLoadBalancingV2::Listener
     Properties:
@@ -182,8 +192,15 @@ Resources:
       Port: 80
       Protocol: HTTP
       DefaultActions:
-        - Type: forward
-          TargetGroupArn: !Ref ApplicationTargetGroup
+        - !If
+          - HasCertificate
+          - Type: redirect
+            RedirectConfig:
+              Protocol: HTTPS
+              Port: '443'
+              StatusCode: HTTP_301
+          - Type: forward
+            TargetGroupArn: !Ref ApplicationTargetGroup
 
   HTTPSListener:
     Type: AWS::ElasticLoadBalancingV2::Listener
@@ -200,8 +217,8 @@ Resources:
           TargetGroupArn: !Ref ApplicationTargetGroup
 
   # ---------------------------------------------------------------- IAM
-  # No fixed RoleName / InstanceProfileName: cs-testapp-ec2.yaml uses
-  # CS-TestApp-EC2-Role, so both stacks can exist during the cut-over.
+  # No fixed RoleName / InstanceProfileName, so CloudFormation can replace
+  # them on update without a name collision.
   InstanceRole:
     Type: AWS::IAM::Role
     Properties:
@@ -293,32 +310,55 @@ Resources:
 
         setup:
           files:
-            /etc/systemd/system/cs-testapp.service:
-              content: |
-                [Unit]
-                Description=CS-TestApp Node.js app (test-engine)
-                After=network-online.target
-                [Service]
-                User=nodeapp
-                EnvironmentFile=/etc/cs-testapp/release.env
-                Environment=NODE_ENV=production
-                ExecStart=/opt/cs-testapp/start.sh
-                Restart=always
-                RestartSec=5
-                [Install]
-                WantedBy=multi-user.target
-            /opt/cs-testapp/start.sh:
-              content: |
-                #!/bin/bash
-                cd "/opt/cs-testapp/current/${APP_SUBDIR:-.}" || exit 1
-                exec npm start
-              mode: '000755'
+            # nginx serves the React build and proxies /api/ to the FastAPI
+            # backend (not built yet: /api/ returns 502 until it runs on :8000).
+            # The ALB terminates HTTPS, so nginx only speaks plain HTTP.
+            /etc/nginx/conf.d/foodfast.conf:
+              content: !Sub |
+                server {
+                    listen ${AppPort} default_server;
+                    server_name _;
+
+                    add_header X-Content-Type-Options "nosniff" always;
+                    add_header X-Frame-Options "SAMEORIGIN" always;
+                    add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+
+                    root /var/www/foodfast;
+                    index index.html;
+
+                    gzip on;
+                    gzip_types text/css application/javascript application/json image/svg+xml;
+
+                    location /api/ {
+                        proxy_pass http://127.0.0.1:8000;
+                        proxy_http_version 1.1;
+                        proxy_set_header Host              $host;
+                        proxy_set_header X-Real-IP         $remote_addr;
+                        proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+                        proxy_set_header X-Forwarded-Proto $http_x_forwarded_proto;
+                        proxy_read_timeout 60s;
+                    }
+
+                    # Hashed build assets can be cached aggressively
+                    location /assets/ {
+                        expires 1y;
+                        add_header Cache-Control "public, immutable";
+                        try_files $uri =404;
+                    }
+
+                    # Single-page app fallback so client-side routes (/cart, /driver, ...) work on refresh
+                    location / {
+                        try_files $uri $uri/ /index.html;
+                    }
+                }
+              mode: '000644'
               owner: root
               group: root
             /opt/cs-testapp/deploy.sh:
               content: |
                 #!/bin/bash
-                # Pulls the pipeline's source zip from S3 and (re)starts the app.
+                # Pulls the pipeline's source zip from S3, builds the React app and
+                # publishes it to the nginx web root.
                 set -euo pipefail
                 source /etc/cs-testapp/release.env
                 if [ -z "${ARTIFACT_BUCKET:-}" ] || [ -z "${ARTIFACT_KEY:-}" ]; then
@@ -327,24 +367,29 @@ Resources:
                 fi
                 export HOME=/root
                 BASE=/opt/cs-testapp
+                WEB_ROOT=/var/www/foodfast
                 REL="$BASE/releases/$(date +%Y%m%d%H%M%S)"
                 mkdir -p "$REL"
                 echo "Deploying s3://$ARTIFACT_BUCKET/$ARTIFACT_KEY"
                 aws s3 cp "s3://$ARTIFACT_BUCKET/$ARTIFACT_KEY" /tmp/cs-testapp.zip --region "$AWS_REGION" --only-show-errors
                 unzip -q -o /tmp/cs-testapp.zip -d "$REL"
                 rm -f /tmp/cs-testapp.zip
-                APP="$REL/${APP_SUBDIR:-.}"
+                APP="$REL/$APP_SUBDIR"
                 if [ ! -f "$APP/package.json" ]; then
-                  echo "No package.json in $APP - nothing to start yet"
-                  exit 0
+                  # Fail the deploy (and the rolling update) rather than go live with no site.
+                  echo "No package.json in $APP - check the AppSubdir parameter" >&2
+                  exit 1
                 fi
                 cd "$APP"
-                if [ -f package-lock.json ]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi
-                npm run build --if-present
-                npm prune --omit=dev
-                chown -R nodeapp:nodeapp "$REL"
+                # VITE_* settings are read at build time.
+                export VITE_USE_MOCK_API VITE_API_BASE_URL
+                npm ci --no-audit --no-fund
+                npm run build
+                rsync -a --delete "$APP/dist/" "$WEB_ROOT/"
+                chown -R nginx:nginx "$WEB_ROOT"
                 ln -sfn "$REL" "$BASE/current"
-                systemctl restart cs-testapp
+                nginx -t
+                systemctl reload nginx
                 ls -1dt "$BASE"/releases/* | tail -n +4 | xargs -r rm -rf
                 echo "Deploy complete"
               mode: '000755'
@@ -360,11 +405,11 @@ Resources:
                   echo '/swapfile swap swap defaults 0 0' >> /etc/fstab
                 fi
             02_packages:
-              command: !Sub dnf install -y nodejs${NodeMajorVersion} nodejs${NodeMajorVersion}-npm unzip
-            03_app_user:
-              command: id nodeapp || useradd --system --create-home --shell /sbin/nologin nodeapp
-            04_services:
-              command: systemctl daemon-reload && systemctl enable cs-testapp
+              command: !Sub dnf install -y nodejs${NodeMajorVersion} nodejs${NodeMajorVersion}-npm unzip rsync nginx
+            03_web_root:
+              command: mkdir -p /var/www/foodfast && chown nginx:nginx /var/www/foodfast
+            04_nginx:
+              command: nginx -t && systemctl enable --now nginx
 
         deploy:
           files:
@@ -378,6 +423,8 @@ Resources:
                     AWS_REGION=${AWS::Region}
                     PORT=${AppPort}
                     CART_TABLE_NAME=${CartTableName}
+                    VITE_USE_MOCK_API=${UseMockApi}
+                    VITE_API_BASE_URL=/api
                   - CartTableName:
                       Fn::ImportValue: !Sub ${DynamoDbStackName}-CartTableName
               mode: '000644'

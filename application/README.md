@@ -6,8 +6,8 @@ A proof-of-concept web store for a food distributor, **Food Fast**.
 | --- | --- | --- |
 | Web front end | **Built** | React 19, Vite 8, React Router 7, Leaflet (JavaScript / HTML / CSS) |
 | Backend API | Not built yet (contract documented) | Python 3.12, FastAPI |
-| Database | Not ready yet | PostgreSQL on AWS RDS |
-| Hosting | EC2, native install | Amazon Linux 2023, nginx, systemd |
+| Database | Provisioned, not connected yet | PostgreSQL 18 on AWS RDS |
+| Hosting | EC2 Auto Scaling behind an ALB (CloudFormation) | Amazon Linux 2023, nginx, systemd |
 
 The front end runs today against an **in-browser mock API**, so the whole experience can be
 demoed without a backend. When the FastAPI service exists, flip one environment variable.
@@ -43,20 +43,18 @@ Tip: place a guest order, then log in as `dispatcher` in another tab to watch it
 
 ## Repository layout
 
+This folder lives at `application/` in the test-engine repo. The AWS infrastructure is in
+`../cloudformation/`.
+
 ```
-.
+application/
 ├── frontend/            React + Vite app
 │   ├── src/api/         mockApi.js, realApi.js, catalog data, switch (index.js)
 │   ├── src/pages/       storefront, driver, and dispatch pages
 │   ├── src/components/  layout, product card, map, route guard, polling hook
 │   └── src/context/     cart and auth state
-├── appspec.yml          AWS CodeDeploy application spec (lifecycle hooks)
 ├── deploy/
-│   ├── codedeploy/      hook scripts: before_install, after_install, application_start, validate_service
-│   ├── certs/           foodfast.crt + foodfast.key (committed, long-lived self-signed cert)
-│   ├── nginx/           foodfast.conf (HTTPS, static files, /api proxy)
-│   ├── systemd/         foodfast-api.service (for the future FastAPI backend)
-│   └── scripts/         generate-self-signed-cert.sh, install-codedeploy-agent.sh
+│   └── systemd/         foodfast-api.service (for the future FastAPI backend)
 └── docs/api-contract.md Endpoints the FastAPI backend must implement
 ```
 
@@ -85,112 +83,95 @@ Configured with environment variables (see `frontend/.env.example`):
 `npm run dev` proxies `/api` to `http://localhost:8000`, so a local FastAPI server works with
 `VITE_USE_MOCK_API=false npm run dev`. These variables are read **at build time**.
 
-> **Production builds:** the build runs on the server during deployment. Until the backend is live,
-> it uses the default (mock mode) to demo the PoC. To switch to the real API, create
-> `/etc/foodfast/frontend.env` on the server containing `VITE_USE_MOCK_API=false` and redeploy.
+> **Production builds:** the build runs on each server during deployment. It uses mock mode
+> until the backend is live. To switch to the real API, set the `UseMockApi` parameter of the
+> ALB stack to `false` (see below).
 
-## Deploying to EC2 with AWS CodeDeploy (GitHub source)
+## Deploying to AWS
 
-The instance is provisioned elsewhere (Amazon Linux 2023). CodeDeploy pulls this repository from
-GitHub, unpacks it on the instance, and runs the hooks listed in [`appspec.yml`](appspec.yml):
+Everything is provisioned by the CloudFormation templates in `../cloudformation/` (us-east-2).
+Deploy the stacks in this order:
 
-| Hook | What it does |
-| --- | --- |
-| `BeforeInstall` | Installs nginx, rsync, and Node.js (official nodejs.org binary, pinned major in `deploy/codedeploy/common.sh`, SHA-256 verified) |
-| *(file copy)* | CodeDeploy places the repo in `/opt/foodfast/release` |
-| `AfterInstall` | Runs `npm ci && npm run build`, publishes `dist/` to `/var/www/foodfast`, installs the TLS cert and nginx config, runs `nginx -t` |
-| `ApplicationStart` | Starts or reloads nginx |
-| `ValidateService` | Checks `https://localhost/` and `/driver` return 200 and HTTP redirects to HTTPS. A failure fails the deployment |
+| Stack | Template | What it creates |
+| --- | --- | --- |
+| `CS-TestApp-VPC-Stack` | `cs-testapp-vpc.yaml` | VPC, public and private subnets, security groups, RDS subnet group |
+| `CS-TestApp-S3-Stack` | `cs-testapp-s3.yaml` | Delivery and Orders buckets |
+| `CS-TestApp-DynamoDB-Stack` | `cs-testapp-dynamodb.yaml` | Cart table |
+| `CS-TestApp-DB-Stack` | `cs-testapp-db.yaml` | PostgreSQL on RDS (not used by the app yet) |
+| `CS-TestApp-ALB-Stack` | `cs-testapp-alb.yaml` | Load balancer, Auto Scaling Group, and the app servers |
 
-CodeDeploy does **not** run a build step, which is why the React app is built on the instance.
-Because the build runs there, the instance needs outbound internet access to `registry.npmjs.org`
-and `nodejs.org`.
+### How a deployment works
 
-### One-time AWS setup
+CodePipeline takes the repository from GitHub and updates `CS-TestApp-ALB-Stack`, passing the
+source zip's location as the `ArtifactBucket` and `ArtifactKey` parameters. That changes the
+launch template, so the Auto Scaling Group replaces instances one at a time. Each new instance:
 
-1. **Instance prerequisites.** Attach an IAM instance profile that lets the agent work with
-   CodeDeploy (managed policy `AmazonEC2RoleforAWSCodeDeploy`), tag the instance (for example
-   `App=foodfast`), and install the agent:
-   `sudo ./deploy/scripts/install-codedeploy-agent.sh <region>` (this can go in EC2 user data in
-   your provisioning project).
-2. **Security group.** Open ports **80 and 443**.
-3. **CodeDeploy application.** Create an application with the **EC2/On-premises** compute platform.
-4. **Deployment group.** Target the instance by tag, attach a CodeDeploy service role
-   (`AWSCodeDeployRole`), and enable **automatic rollback on deployment failure**.
-5. **GitHub connection.** Authorize AWS CodeDeploy to access your GitHub account/organization and
-   repository when creating a deployment.
-6. **Deploy.** Create a deployment from the console or CLI, choosing the GitHub repository and a
-   commit ID. For example:
+1. Installs Node.js (dnf package), nginx, and rsync, and starts nginx.
+2. Downloads the source zip from the pipeline's S3 bucket.
+3. Runs `npm ci && npm run build` in `application/frontend`.
+4. Copies `dist/` to `/var/www/foodfast` and reloads nginx.
+5. Signals CloudFormation. If any step fails, the rolling update stops and rolls back.
 
-   ```bash
-   aws deploy create-deployment \
-     --application-name foodfast \
-     --deployment-group-name foodfast-prod \
-     --github-location repository=<org>/<repo>,commitId=<sha>
-   ```
+nginx listens on port 3000 (`AppPort`) for load balancer traffic. It serves the React build,
+falls back to `index.html` so client-side routes like `/cart` work on refresh, and sends
+`/api/` to `127.0.0.1:8000`. Its configuration is written by the ALB template, not stored here.
+The load balancer health check requests `/`.
 
-CodeDeploy does not start deployments from GitHub pushes by itself. To deploy on every push,
-trigger the `create-deployment` call from a GitHub Actions workflow (or use CodePipeline with a
-GitHub source).
+Instances are in public subnets with a public IP for outbound access (npm, the pipeline bucket,
+CloudFormation). Inbound traffic is allowed from the load balancer only.
 
-Then browse to `https://<ec2-host>/`. The browser will warn about the self-signed certificate
-unless you trust it (see below).
+### ALB stack parameters that affect the app
 
-### The committed self-signed certificate
+| Parameter | Default | Meaning |
+| --- | --- | --- |
+| `AppSubdir` | `application/frontend` | Folder in the repo that holds the front end's `package.json` |
+| `UseMockApi` | `true` | `false` builds the front end against the real API at `/api` |
+| `NodeMajorVersion` | `22` | Node.js major version installed with dnf (`22` or `24`) |
+| `CertificateArn` | *(empty)* | ACM certificate for HTTPS on the load balancer |
+| `AppPort` | `3000` | Port nginx listens on. Must match `AppPort` in the VPC stack |
 
-The TLS certificate and private key live in [`deploy/certs/`](deploy/certs) and are installed by the
-`AfterInstall` hook, so **every server presents the same certificate** as you scale out. It is valid
-for 10 years (until Dec 2036).
+Browse to the `AppURL` output of the ALB stack.
 
-- **Current SANs:** `foodfast.local`, `*.foodfast.local`, `localhost`, `127.0.0.1`. Browsers and
-  clients only accept the certificate for names or IPs in its SAN list. If you will reach the site by
-  a different hostname or IP (for example an EC2 DNS name or a load balancer name), regenerate it
-  **before you commit and deploy for real**:
+### HTTPS
 
-  ```bash
-  ./deploy/scripts/generate-self-signed-cert.sh --force shop.example.internal 10.0.1.25
-  ```
+The load balancer handles HTTPS, so the servers only speak plain HTTP. Without a certificate the
+site is served over HTTP. To turn on HTTPS you need a domain: request a certificate for it in
+AWS Certificate Manager (us-east-2), point the domain at the load balancer, and set
+`CertificateArn`. The load balancer then listens on 443 and redirects HTTP to HTTPS.
 
-  The script refuses to overwrite an existing certificate without `--force`, because replacing it
-  changes the certificate on every server and invalidates anything that trusted the old one.
-- **Distributing trust:** give `deploy/certs/foodfast.crt` (the public part) to any client or server
-  that should trust it, for example by adding it to the system trust store
-  (`/etc/pki/ca-trust/source/anchors/` then `update-ca-trust`).
-- **Security warning:** the private key (`foodfast.key`) is committed to the repository, so anyone
-  with read access to the repo can impersonate the site. That is acceptable for a throwaway PoC with
-  a private repo, but **do not reuse this key or certificate for anything real**. Keep the repo
-  private, and move to AWS Certificate Manager (with a load balancer), Secrets Manager, or an issued
-  certificate before handling real customer data.
+### Troubleshooting an instance
 
-### HTTPS with a real certificate (later)
-
-Self-signed certificates are only for the PoC. Public CAs (including Let's Encrypt) will not issue
-certificates for a bare IP or `ec2-*.amazonaws.com` name, so you need a domain. When you have one:
-
-1. Point a DNS record at the instance.
-2. Set `server_name your-domain.com;` in `deploy/nginx/foodfast.conf`.
-3. Install certbot and run `sudo certbot --nginx -d your-domain.com`, or update the
-   `ssl_certificate` and `ssl_certificate_key` paths to the issued certificate.
+Open a shell with Session Manager (EC2 console > Connect > Session Manager, or the command in
+the stack's `ShellAccess` output). The deploy log is in `/var/log/cfn-init-cmd.log` and
+`/var/log/cfn-init.log`. nginx logs are in `/var/log/nginx/`.
 
 ## Backend (future)
 
 The backend is not part of this phase. Its contract is in [`docs/api-contract.md`](docs/api-contract.md).
-Hosting expectations are already set up:
+Already in place:
 
-- nginx proxies `https://<host>/api/*` to `http://127.0.0.1:8000/api/*`
+- nginx sends `/api/*` to `http://127.0.0.1:8000/api/*` (until the backend runs, those requests
+  return 502)
 - `deploy/systemd/foodfast-api.service` runs `uvicorn app.main:app` from
   `/opt/foodfast/backend`, reading config (RDS `DATABASE_URL`, JWT secret) from
   `/etc/foodfast/api.env`
+- The RDS database, and security groups that let the app servers reach it on port 5432
 
-Amazon Linux 2023 ships Python 3.9 by default, so install 3.12 for the backend:
+Still to add to the ALB template when the backend is built:
 
-```bash
-sudo dnf install -y python3.12 python3.12-pip
-python3.12 -m venv /opt/foodfast/backend/.venv
-```
+- Install Python 3.12 (Amazon Linux 2023 ships 3.9), create the virtualenv, and install the
+  backend's dependencies:
 
-To switch the front end over: build with `VITE_USE_MOCK_API=false`, deploy, and the UI will call
-the real API with no code changes.
+  ```bash
+  sudo dnf install -y python3.12 python3.12-pip
+  python3.12 -m venv /opt/foodfast/backend/.venv
+  ```
+
+- Import the DB stack's endpoint and secret ARN, allow the instance role
+  `secretsmanager:GetSecretValue` on that secret, and write `/etc/foodfast/api.env`
+- Install and start `foodfast-api.service`
+
+Then set `UseMockApi` to `false` and the UI will call the real API with no code changes.
 
 ## Notes and limitations
 
