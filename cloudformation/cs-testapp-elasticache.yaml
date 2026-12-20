@@ -1,0 +1,84 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'AWS ElastiCache (Redis) Replication Group with Subnet and Security Groups'
+
+Parameters:
+  NetworkStackName:
+    Type: String
+    Description: Name of the CloudFormation stack that created the VPC, subnets, and security groups
+
+  CacheNodeType:
+    Type: String
+    Default: cache.t4g.micro
+    AllowedValues:
+      - cache.t4g.micro
+      - cache.t4g.small
+      - cache.r7g.large
+    Description: Compute and memory capacity of the cache nodes
+
+  EngineVersion:
+    Type: String
+    Default: '7.1'
+    Description: Redis engine version
+
+Resources:
+  # 1. Security Group allowing Redis traffic (port 6379) from your EC2 instances
+  CacheSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow inbound Redis traffic from compute security group
+      VpcId:
+        Fn::ImportValue: !Sub '${NetworkStackName}-VpcId'
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 6379
+          ToPort: 6379
+          SourceSecurityGroupId:
+            Fn::ImportValue: !Sub '${NetworkStackName}-ComputeSecurityGroupId'
+
+  # 2. Subnet Group placing nodes in your private subnets
+  CacheSubnetGroup:
+    Type: AWS::ElastiCache::SubnetGroup
+    Properties:
+      Description: Private subnets for ElastiCache cluster
+      SubnetIds:
+        - Fn::ImportValue: !Sub '${NetworkStackName}-PrivateSubnetAId'
+        - Fn::ImportValue: !Sub '${NetworkStackName}-PrivateSubnetBId'
+        - Fn::ImportValue: !Sub '${NetworkStackName}-PrivateSubnetCId'
+
+  # 3. Replication Group (Primary + Replica with Automatic Failover)
+  RedisReplicationGroup:
+    Type: AWS::ElastiCache::ReplicationGroup
+    Properties:
+      ReplicationGroupDescription: Production Redis Replication Group
+      Engine: redis
+      EngineVersion: !Ref EngineVersion
+      CacheNodeType: !Ref CacheNodeType
+      NumCacheClusters: 2
+      AutomaticFailoverEnabled: true
+      MultiAZEnabled: true
+      AtRestEncryptionEnabled: true
+      TransitEncryptionEnabled: true
+      CacheSubnetGroupName: !Ref CacheSubnetGroup
+      SecurityGroupIds:
+        - !Ref CacheSecurityGroup
+      PreferredMaintenanceWindow: sun:05:00-sun:06:00
+      SnapshotRetentionLimit: 7
+
+Outputs:
+  PrimaryEndpoint:
+    Description: Primary endpoint for write operations
+    Value: !GetAtt RedisReplicationGroup.PrimaryEndPoint.Address
+    Export:
+      Name: !Sub '${AWS::StackName}-PrimaryEndpoint'
+
+  ReaderEndpoint:
+    Description: Reader endpoint for read operations
+    Value: !GetAtt RedisReplicationGroup.ReaderEndPoint.Address
+    Export:
+      Name: !Sub '${AWS::StackName}-ReaderEndpoint'
+
+  Port:
+    Description: Port for connecting to the cache
+    Value: !GetAtt RedisReplicationGroup.PrimaryEndPoint.Port
+    Export:
+      Name: !Sub '${AWS::StackName}-Port'
