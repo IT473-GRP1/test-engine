@@ -1,0 +1,71 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'Single-node Free-Tier AWS ElastiCache (Redis) Cluster with Subnet and Security Groups'
+
+Parameters:
+  NetworkStackName:
+    Type: String
+    Description: Name of the CloudFormation stack that created the VPC, subnets, and security groups
+
+  CacheNodeType:
+    Type: String
+    Default: cache.t3.micro
+    AllowedValues:
+      - cache.t3.micro
+      - cache.t2.micro
+    Description: Free-tier eligible compute and memory capacity of the cache node
+
+  EngineVersion:
+    Type: String
+    Default: '7.1'
+    Description: Redis engine version
+
+Resources:
+  # 1. Security Group allowing Redis traffic (port 6379) from your EC2 instances
+  CacheSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow inbound Redis traffic from compute security group
+      VpcId:
+        Fn::ImportValue: !Sub '${NetworkStackName}-VpcId'
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 6379
+          ToPort: 6379
+          SourceSecurityGroupId:
+            Fn::ImportValue: !Sub '${NetworkStackName}-ComputeSecurityGroupId'
+
+  # 2. Subnet Group placing the node in your private subnets
+  CacheSubnetGroup:
+    Type: AWS::ElastiCache::SubnetGroup
+    Properties:
+      Description: Private subnets for ElastiCache cluster
+      SubnetIds:
+        - Fn::ImportValue: !Sub '${NetworkStackName}-PrivateSubnetAId'
+        - Fn::ImportValue: !Sub '${NetworkStackName}-PrivateSubnetBId'
+        - Fn::ImportValue: !Sub '${NetworkStackName}-PrivateSubnetCId'
+
+  # 3. Single-Node Free-Tier Redis Cluster (No Replication)
+  RedisCluster:
+    Type: AWS::ElastiCache::CacheCluster
+    Properties:
+      Engine: redis
+      EngineVersion: !Ref EngineVersion
+      CacheNodeType: !Ref CacheNodeType
+      NumCacheNodes: 1
+      CacheSubnetGroupName: !Ref CacheSubnetGroup
+      VpcSecurityGroupIds:
+        - !Ref CacheSecurityGroup
+      PreferredMaintenanceWindow: sun:05:00-sun:06:00
+
+Outputs:
+  PrimaryEndpoint:
+    Description: Endpoint for connecting to the Redis cache
+    Value: !GetAtt RedisCluster.RedisEndpoint.Address
+    Export:
+      Name: !Sub '${AWS::StackName}-PrimaryEndpoint'
+
+  Port:
+    Description: Port for connecting to the cache
+    Value: !GetAtt RedisCluster.RedisEndpoint.Port
+    Export:
+      Name: !Sub '${AWS::StackName}-Port'
